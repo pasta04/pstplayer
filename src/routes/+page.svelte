@@ -50,6 +50,7 @@
 		MANUAL_RECONNECT_TIMEOUT_SEC,
 		type PeerCastState,
 	} from '$lib/reconnect-status';
+	import { bufferingText } from '$lib/buffering-status';
 	import {
 		followAfterScroll,
 		gapToBottom,
@@ -252,6 +253,8 @@
 	// Polled from the libmpv engine (player_status). null until first
 	// successful sample.
 	let playerStat = $state<PlayerStatus | null>(null);
+	/// 設定の再生バッファ秒数 (config.player.buffer_sec)。「バッファ中」表示の目標値。
+	let bufferTargetSec = $state(0);
 
 	// Right-click context menu over the player area.
 	let ctxMenu = $state<{ x: number; y: number } | null>(null);
@@ -637,6 +640,10 @@
 			submitKey = cfg?.bbs?.submitKey === 'shift_enter' ? 'shift_enter' : 'ctrl_enter';
 			notifyOnNewPost = cfg?.bbs?.notifyOnNewPost === true;
 			autoscroll = cfg?.bbs?.autoscroll !== false;
+			{
+				const b = Number(cfg?.player?.buffer_sec);
+				bufferTargetSec = Number.isFinite(b) && b > 0 ? Math.round(b) : 0;
+			}
 			{
 				const sp = Number(cfg?.bbs?.autoscrollSpeed);
 				autoscrollSpeed = Number.isFinite(sp) && sp > 0 ? sp : 600;
@@ -2823,6 +2830,16 @@
 		</span>
 
 		<span class="s-msg">
+			<!-- 再生バッファを溜めている間 (開始前 / 途切れ後)。固まって見えない
+			     ようにステータスバーへ溜まり具合を出す。 -->
+			{#if playerStat?.buffering}
+				<span class="buffering"
+					><span class="spinner" aria-hidden="true"></span>{bufferingText(
+						playerStat.cacheSec,
+						bufferTargetSec,
+					)}</span
+				>
+			{/if}
 			{#if reconnectStatus}
 				<span class="reconnect" title={reconnectStatus}
 					>{#if manualReconnect || autoReconnect}<span class="spinner" aria-hidden="true"
@@ -3417,7 +3434,16 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 	}
+	.buffering {
+		color: #7cc4ff;
+		font-weight: 500;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
 	/* 再接続の進行中だけ回るリング (文字ごと回らないよう要素を分ける)。 */
+	.buffering .spinner,
 	.reconnect .spinner {
 		display: inline-block;
 		width: 0.75em;
@@ -3435,6 +3461,7 @@
 		}
 	}
 	@media (prefers-reduced-motion: reduce) {
+		.buffering .spinner,
 		.reconnect .spinner,
 		.s-actions button.busy {
 			animation-duration: 2.4s;
