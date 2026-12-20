@@ -39,6 +39,14 @@
 	let stallTicks = 0;
 	// hls.js 作り直し回数 (無限リカバリループ防止)。再生が進んだらリセット。
 	let videoRestarts = 0;
+	// 再生バッファ (秒)。pst-server の [player] buffer_sec。0 なら低遅延優先
+	// (従来動作)。N>0 なら再生開始前と途切れ後に N 秒溜めてから再生する。
+	let bufferSec = 0;
+	// バッファ溜め中の監視タイマー (溜め中は自前で pause している)。
+	let bufferHold: ReturnType<typeof setInterval> | null = null;
+	// HLS は元々 ~25 秒遅延 (先読みはライブ端までの ~16〜24 秒) なので、
+	// それ以上は溜まりきらない。溜める量をこの値で頭打ちにする。
+	const HLS_MAX_HOLD_SEC = 15;
 
 	let channelInfo = $state<ChannelInfo | null>(null);
 	let bbsUrl = $state('');
@@ -79,15 +87,24 @@
 			videoStatus = 'エラー: ?id=<channel_id> が指定されていません';
 			return;
 		}
-		// 書き込み既定値 (pst-server の [bbs]) を読む。失敗時は既定のまま。
-		getConfig()
+		// 書き込み既定値 (pst-server の [bbs]) と再生バッファ ([player]) を
+		// 読む。失敗時は既定のまま。バッファ量はプレイヤー生成時に使うので
+		// 読み終わってから映像を開始する。
+		const id = channelId;
+		const cfgLoaded = getConfig()
 			.then((cfg) => {
 				postName = cfg?.bbs?.defaultName ?? '';
 				postMail = cfg?.bbs?.defaultMail ?? 'sage';
+				const b = Number(cfg?.player?.buffer_sec ?? 0);
+				bufferSec = Number.isFinite(b) && b > 0 ? Math.min(b, 60) : 0;
 			})
 			.catch(() => undefined);
-		void startVideo(channelId);
-		void startBbs(channelId);
+		void cfgLoaded.then(() => startVideo(id));
+		void startBbs(id);
+		// 途切れ (バッファ枯渇) で waiting になったら溜め直す。
+		video?.addEventListener('waiting', () => {
+			if (video && video.currentTime > 0) holdUntilBuffered(video);
+		});
 	});
 
 	onDestroy(() => {
@@ -95,7 +112,65 @@
 		hls?.destroy();
 		if (pollTimer) clearInterval(pollTimer);
 		if (stallTimer) clearInterval(stallTimer);
+		clearBufferHold();
 	});
+
+	/// 現在位置から先にバッファ済みの秒数。
+	function bufferedAhead(el: HTMLVideoElement): number {
+		const t = el.currentTime;
+		for (let i = 0; i < el.buffered.length; i++) {
+			if (el.buffered.start(i) <= t + 0.3 && el.buffered.end(i) >= t) {
+				return el.buffered.end(i) - t;
+			}
+		}
+		return 0;
+	}
+
+	function clearBufferHold() {
+		if (bufferHold) clearInterval(bufferHold);
+		bufferHold = null;
+	}
+
+	/// 再生する (音声付き autoplay がブロックされたらミュートで再生)。
+	function playNow(el: HTMLVideoElement) {
+		el.play().catch(() => {
+			el.muted = true;
+			el.play().catch(() => undefined);
+		});
+	}
+
+	/// bufferSec ぶん溜まるまで一時停止して待ち、溜まったら再生する。
+	/// bufferSec = 0 なら即再生 (従来動作)。ライブ配信は実時間でしか
+	/// 届かないので、溜めた秒数がそのまま揺らぎ吸収のクッションになる。
+	/// 上流が止まっていて溜まらない場合に永久に待たないよう、一定時間で
+	/// 諦めて再生を試みる (停滞は stall watchdog が拾う)。
+	function holdUntilBuffered(el: HTMLVideoElement) {
+		const target = hls ? Math.min(bufferSec, HLS_MAX_HOLD_SEC) : bufferSec;
+		if (target <= 0) {
+			if (el.paused) playNow(el);
+			return;
+		}
+		if (bufferHold) return;
+		if (bufferedAhead(el) >= target) {
+			if (el.paused) playNow(el);
+			return;
+		}
+		el.pause();
+		const startedAt = Date.now();
+		const giveUpMs = (target + 20) * 1000;
+		const tick = () => {
+			const ahead = bufferedAhead(el);
+			if (ahead >= target || Date.now() - startedAt > giveUpMs) {
+				clearBufferHold();
+				videoStatus = '';
+				playNow(el);
+				return;
+			}
+			videoStatus = `バッファ中… ${ahead.toFixed(1)} / ${target} 秒`;
+		};
+		bufferHold = setInterval(tick, 250);
+		tick();
+	}
 
 	/// FLV 直結再生 (mpegts.js)。成功したら true。
 	async function startFlv(id: string, el: HTMLVideoElement): Promise<boolean> {
@@ -110,11 +185,14 @@
 			const player = mpegts.createPlayer(
 				{ type: 'flv', isLive: true, url },
 				{
-					// ライブ端追跡: 遅延が 3 秒を超えたら追いかける。
+					// ライブ端追跡: 遅延が 3 秒を超えたら追いかける。バッファ
+					// 指定時は「溜めた分」を追跡で捨てないよう、許容遅延を
+					// bufferSec より十分大きくし、追いついた後も bufferSec
+					// ぶん残す。
 					enableStashBuffer: false,
 					liveBufferLatencyChasing: true,
-					liveBufferLatencyMaxLatency: 3.0,
-					liveBufferLatencyMinRemain: 0.5,
+					liveBufferLatencyMaxLatency: bufferSec > 0 ? bufferSec + Math.max(5, bufferSec / 2) : 3.0,
+					liveBufferLatencyMinRemain: bufferSec > 0 ? bufferSec : 0.5,
 					autoCleanupSourceBuffer: true,
 				},
 			);
@@ -129,10 +207,7 @@
 				'canplay',
 				() => {
 					if (!el.paused) return;
-					el.play().catch(() => {
-						el.muted = true;
-						el.play().catch(() => undefined);
-					});
+					holdUntilBuffered(el);
 				},
 				{ once: true },
 			);
@@ -147,6 +222,7 @@
 
 	/// 現行プレイヤーを破棄して startVideo をやり直す (再接続)。
 	function scheduleVideoRebuild(id: string, delayMs: number) {
+		clearBufferHold();
 		try {
 			flvPlayer?.destroy();
 		} catch {
@@ -235,6 +311,7 @@
 				let mediaRecovers = 0;
 				let lastRecoverAt = 0;
 				const rebuild = () => {
+					clearBufferHold();
 					h.destroy();
 					if (hls !== h) return;
 					hls = null;
@@ -279,10 +356,7 @@
 					'canplay',
 					() => {
 						if (!el.paused) return;
-						el.play().catch(() => {
-							el.muted = true;
-							el.play().catch(() => undefined);
-						});
+						holdUntilBuffered(el);
 					},
 					{ once: true },
 				);

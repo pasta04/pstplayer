@@ -307,6 +307,14 @@ pub struct PlayerConfig {
     /// - ユーザ手動 stop / 別チャンネル load でリセット
     #[serde(default)]
     pub auto_reconnect: bool,
+    /// 再生開始前 / 途切れた後に溜めるバッファ量 (秒)。0 (既定) なら
+    /// 従来どおり低遅延優先 (データが来たらすぐ再生)。不安定な配信で
+    /// 途切れが多いときに増やすと、その分だけ遅延が増える代わりに
+    /// 回線の揺らぎを吸収する。libmpv の `cache-pause-initial` /
+    /// `cache-pause-wait` へ渡す (次回 load から反映)。上限
+    /// [`MAX_BUFFER_SEC`]。
+    #[serde(default)]
+    pub buffer_sec: u32,
     /// チャンネル名ごとに覚えた音量 (最近使った順、先頭が最新)。同じ
     /// チャンネルを開き直したときに前回の音量へ戻すために使う。ここに
     /// 無いチャンネルは `volume` (初期音量) を使う。
@@ -320,6 +328,9 @@ pub struct ChannelVolume {
     pub name: String,
     pub volume: u8,
 }
+
+/// [`PlayerConfig::buffer_sec`] の上限 (秒)。
+pub const MAX_BUFFER_SEC: u32 = 60;
 
 /// 覚えるチャンネル数の上限。超えたら古い順に捨てる。
 pub const MAX_CHANNEL_VOLUMES: usize = 200;
@@ -366,6 +377,7 @@ impl Default for PlayerConfig {
             recording_dir: String::new(),
             recording_ext: String::new(),
             auto_reconnect: false,
+            buffer_sec: 0,
             channel_volumes: Vec::new(),
         }
     }

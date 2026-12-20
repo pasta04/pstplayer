@@ -34,6 +34,13 @@ public_url = ""
 debug = false
 dir = ""
 
+# ブラウザ視聴ページの再生設定。
+# buffer_sec: 再生開始前 / 途切れ後に溜めるバッファ (秒)。0 (既定) は
+# 低遅延優先。不安定な配信で止まりやすいときに 5〜15 程度へ増やすと、
+# 遅延が増える代わりに途切れにくくなる (上限 60、HLS 再生時は最大 15)。
+[player]
+buffer_sec = 0
+
 # 録画機能 (既定 OFF)。
 # enabled = true かつ dir 指定で /api/record/start が動く。
 # SD カードへの書き込みを避けるには dir を USB / SSD マウント先にする。

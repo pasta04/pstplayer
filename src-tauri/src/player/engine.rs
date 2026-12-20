@@ -273,6 +273,26 @@ impl PlayerEngine {
         self.mpv.command("loadfile", &[url, "replace"]).map_err(map_err)
     }
 
+    /// 再生バッファ量 (秒) を設定する (config.player.buffer_sec)。
+    /// 次の loadfile から効く (再接続 worker の loadfile にも引き継がれる)。
+    ///
+    /// - 0: 従来どおり低遅延優先 (データが届いたら即再生)。
+    /// - N>0: `cache-pause-initial` で開始前に N 秒溜めてから再生し、
+    ///   途切れ (バッファ枯渇) 時も `cache-pause-wait` で N 秒溜め直して
+    ///   から再開する。ライブ配信は実時間でしか届かないので、溜めた分が
+    ///   そのまま遅延 = 揺らぎ吸収のクッションになる。N 秒分を保持
+    ///   できるよう demuxer キャッシュ上限も広げる (16Mbps 相当 2MiB/秒)。
+    pub fn set_buffer_sec(&self, sec: u32) -> AppResult<()> {
+        let sec = sec.min(pst_core::config::schema::MAX_BUFFER_SEC);
+        let (initial, wait, max_bytes) =
+            if sec == 0 { (false, 1.0, 10) } else { (true, f64::from(sec), 10.max(sec * 2 + 10)) };
+        self.mpv.set_property("cache-pause-initial", initial).map_err(map_err)?;
+        self.mpv.set_property("cache-pause-wait", wait).map_err(map_err)?;
+        self.mpv
+            .set_property("demuxer-max-bytes", format!("{max_bytes}MiB").as_str())
+            .map_err(map_err)
+    }
+
     /// Stop playback. `user_stop` フラグを立てて、続いて来る EndFile を
     /// 無視させる。世代番号も進めて待機中の再接続 worker を無効化する。
     pub fn stop(&self) -> AppResult<()> {

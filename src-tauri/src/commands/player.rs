@@ -14,6 +14,10 @@ pub fn player_load(url: String, engine: State<'_, PlayerEngine>) -> Result<(), I
     // のは `player_set_auto_reconnect` 経由。
     if let Ok(cfg) = config::load() {
         engine.set_auto_reconnect(cfg.player.auto_reconnect);
+        // バッファ量 (不安定な配信向け)。失敗しても再生自体は続ける。
+        if let Err(e) = engine.set_buffer_sec(cfg.player.buffer_sec) {
+            eprintln!("warning: failed to apply player.buffer_sec: {e}");
+        }
     }
     engine.load(&url)?;
     // 開発中 (QA スクリプト起動) はうるさいので配信音声をミュートする。
