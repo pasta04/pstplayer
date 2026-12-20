@@ -25,6 +25,9 @@ pub struct Config {
     /// ブラウザ視聴ページの書き込み欄の既定値 (フォームは非表示運用)。
     #[serde(default)]
     pub bbs: BbsDefaults,
+    /// ブラウザ視聴ページの再生設定。
+    #[serde(default)]
+    pub player: PlayerDefaults,
     /// 登録 YP の一覧。サーバ側で `index.txt` を集約して
     /// `GET /api/yp/all` で配信するために使う (pst-server が
     /// 「YP 一覧表示」を担うため)。デスクトップ版 config の `[yp]` と
@@ -52,6 +55,17 @@ impl Default for BbsDefaults {
             default_mail: "sage".into(),
         }
     }
+}
+
+/// ブラウザ視聴ページの再生設定 (サーバ側では使わず、`GET /api/config`
+/// 経由でブラウザがそのまま読む)。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlayerDefaults {
+    /// 再生開始前 / 途切れた後に溜めるバッファ量 (秒)。0 (既定) は
+    /// 低遅延優先。不安定な配信向けに増やすと遅延と引き換えに途切れ
+    /// にくくなる。
+    #[serde(default)]
+    pub buffer_sec: u32,
 }
 
 fn default_mail_sage() -> String {

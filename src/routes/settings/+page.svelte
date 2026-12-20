@@ -209,6 +209,14 @@
 		setTheme(v);
 	}
 
+	/// pst-core の MAX_BUFFER_SEC と揃える。
+	const MAX_BUFFER_SEC = 60;
+	function clampBufferSec(v: unknown): number {
+		const n = Math.round(Number(v));
+		if (!Number.isFinite(n) || n < 0) return 0;
+		return Math.min(n, MAX_BUFFER_SEC);
+	}
+
 	async function save() {
 		if (!cfg) return;
 		saving = true;
@@ -234,10 +242,15 @@
 					default_name: cfg.bbs.defaultName,
 					default_mail: cfg.bbs.defaultMail,
 				};
+				raw.player = {
+					...((raw.player as Record<string, unknown> | null) ?? {}),
+					buffer_sec: clampBufferSec(cfg.player.buffer_sec),
+				};
 				await putServerConfigRaw(raw);
 				message = '保存しました (pst-server の設定ファイルに反映)。';
 				return;
 			}
+			cfg.player.buffer_sec = clampBufferSec(cfg.player.buffer_sec);
 			await setConfig(cfg);
 			// MRU: 直前に入力された host:port を最近使ったホストに push。
 			// (host=空 / port 不正は backend 側で no-op)
@@ -421,9 +434,7 @@
 			<button class:active={tab === 'peercast'} onclick={() => (tab = 'peercast')}>PeerCast</button>
 			<button class:active={tab === 'yp'} onclick={() => (tab = 'yp')}>YP</button>
 			<button class:active={tab === 'bbs'} onclick={() => (tab = 'bbs')}>BBS</button>
-			{#if !browserMode}
-				<button class:active={tab === 'player'} onclick={() => (tab = 'player')}>プレイヤー</button>
-			{/if}
+			<button class:active={tab === 'player'} onclick={() => (tab = 'player')}>プレイヤー</button>
 			<button class:active={tab === 'favorites'} onclick={() => (tab = 'favorites')}>
 				お気に入り
 			</button>
@@ -707,66 +718,87 @@
 				{/if}
 			{:else if tab === 'player'}
 				<label>
-					初期音量 (0-100)
-					<input type="number" min="0" max="100" bind:value={cfg.player.volume} />
-				</label>
-				<label>
-					スナップショット保存先
+					再生バッファ (秒・0 = 低遅延優先)
 					<input
-						type="text"
-						bind:value={cfg.player.snapshot_dir}
-						placeholder="(空 = exe 配下の snapshot/)"
-						onblur={refreshSnapshotPreview}
-					/>
-				</label>
-				<p class="hint small muted">現在の解決先: <code class="path">{snapshotPreview}</code></p>
-				<label>
-					形式
-					<select bind:value={cfg.player.snapshot_format}>
-						<option value="png">PNG (可逆、推奨)</option>
-						<option value="jpg">JPEG (品質 95)</option>
-					</select>
-				</label>
-				<p class="hint small muted">
-					F2 キーまたは配信画面の右クリック → スナップショット で撮影できます。 ファイル名は <code
-						>YYYYMMDD_HHmmss_チャンネル名.png</code
-					> 形式。
-				</p>
-				<label>
-					録画の保存先
-					<input
-						type="text"
-						bind:value={cfg.player.recording_dir}
-						placeholder="(空 = exe 配下の recordings/)"
-						onblur={refreshRecordingPreview}
+						type="number"
+						min="0"
+						max={MAX_BUFFER_SEC}
+						step="1"
+						bind:value={cfg.player.buffer_sec}
 					/>
 				</label>
 				<p class="hint small muted">
-					現在の解決先: <code class="path">{recordingPreview}</code>
+					不安定な配信で映像が頻繁に止まるときに増やします。再生開始前と、途切れて止まった後に
+					この秒数ぶん溜めてから再生するため、<strong>遅延が増える代わりに途切れにくく</strong>
+					なります (目安 5〜15 秒)。0 なら従来どおりデータが届き次第すぐ再生します。次に配信を 開いたときから反映されます。
+					{#if browserMode}
+						<br />ブラウザ視聴の HLS 再生 (iPhone 等) は元々 ~25 秒の遅延があるため、溜める量は最大
+						15 秒までに抑えます。
+					{/if}
 				</p>
-				<label>
-					録画ファイル拡張子
-					<input type="text" bind:value={cfg.player.recording_ext} placeholder="(空 = flv)" />
-				</label>
-				<p class="hint small muted">
-					配信画面の右クリック → ⏺ 録画開始 で開始、もう一度押すと停止。 libmpv の stream-record で
-					**再エンコードせず** 元の stream をそのまま書き出します (CPU
-					負荷ほぼゼロ)。拡張子は元コンテナに合わせて指定してください (FLV 配信なら flv、mkv
-					が安全な選択肢)。
-				</p>
-				<label>
-					<input type="checkbox" bind:checked={cfg.player.auto_reconnect} />
-					自動再接続を有効化する
-				</label>
-				<p class="hint small muted">
-					配信が途中で切れた時に自動で再接続を試みます (PeerCast はリレー網のため、自分の
-					上流が落ちても配信元は続いていることが多い)。 EOF / ERROR / REDIRECT を区別せず再接続
-					を試み、再接続後 3 秒以内に再切断が <strong>3 回連続</strong> したら配信終了とみなして
-					諦めます。上限 10 試行 / 合計 5 分。指数バックオフ (1, 2, 4, 8, 16, 30, 30, 30, 30, 30
-					秒)。 <br />
-					<strong>OFF 時 (既定):</strong> 観察モード。end_file の reason 値をステータス帯に出すだけで実際の再接続はしません。実機で
-					reason の挙動を確認したら ON に切り替えてください。
-				</p>
+				{#if !browserMode}
+					<label>
+						初期音量 (0-100)
+						<input type="number" min="0" max="100" bind:value={cfg.player.volume} />
+					</label>
+					<label>
+						スナップショット保存先
+						<input
+							type="text"
+							bind:value={cfg.player.snapshot_dir}
+							placeholder="(空 = exe 配下の snapshot/)"
+							onblur={refreshSnapshotPreview}
+						/>
+					</label>
+					<p class="hint small muted">現在の解決先: <code class="path">{snapshotPreview}</code></p>
+					<label>
+						形式
+						<select bind:value={cfg.player.snapshot_format}>
+							<option value="png">PNG (可逆、推奨)</option>
+							<option value="jpg">JPEG (品質 95)</option>
+						</select>
+					</label>
+					<p class="hint small muted">
+						F2 キーまたは配信画面の右クリック → スナップショット で撮影できます。 ファイル名は <code
+							>YYYYMMDD_HHmmss_チャンネル名.png</code
+						> 形式。
+					</p>
+					<label>
+						録画の保存先
+						<input
+							type="text"
+							bind:value={cfg.player.recording_dir}
+							placeholder="(空 = exe 配下の recordings/)"
+							onblur={refreshRecordingPreview}
+						/>
+					</label>
+					<p class="hint small muted">
+						現在の解決先: <code class="path">{recordingPreview}</code>
+					</p>
+					<label>
+						録画ファイル拡張子
+						<input type="text" bind:value={cfg.player.recording_ext} placeholder="(空 = flv)" />
+					</label>
+					<p class="hint small muted">
+						配信画面の右クリック → ⏺ 録画開始 で開始、もう一度押すと停止。 libmpv の stream-record
+						で **再エンコードせず** 元の stream をそのまま書き出します (CPU
+						負荷ほぼゼロ)。拡張子は元コンテナに合わせて指定してください (FLV 配信なら flv、mkv
+						が安全な選択肢)。
+					</p>
+					<label>
+						<input type="checkbox" bind:checked={cfg.player.auto_reconnect} />
+						自動再接続を有効化する
+					</label>
+					<p class="hint small muted">
+						配信が途中で切れた時に自動で再接続を試みます (PeerCast はリレー網のため、自分の
+						上流が落ちても配信元は続いていることが多い)。 EOF / ERROR / REDIRECT を区別せず再接続
+						を試み、再接続後 3 秒以内に再切断が <strong>3 回連続</strong> したら配信終了とみなして
+						諦めます。上限 10 試行 / 合計 5 分。指数バックオフ (1, 2, 4, 8, 16, 30, 30, 30, 30, 30
+						秒)。 <br />
+						<strong>OFF 時 (既定):</strong> 観察モード。end_file の reason 値をステータス帯に出すだけで実際の再接続はしません。実機で
+						reason の挙動を確認したら ON に切り替えてください。
+					</p>
+				{/if}
 			{:else if tab === 'favorites'}
 				<p class="hint small muted">
 					各ルールはチャンネル一覧 (YP・PeerCast) に対して上から評価され、最初にマッチした

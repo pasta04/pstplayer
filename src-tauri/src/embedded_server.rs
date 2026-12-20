@@ -57,6 +57,7 @@ pub fn map_config(
             default_name: desktop.bbs.default_name.clone(),
             default_mail: desktop.bbs.default_mail.clone(),
         },
+        player: pst_server::config::PlayerDefaults { buffer_sec: desktop.player.buffer_sec },
         recording: pst_server::config::RecordingConfig {
             enabled: true,
             dir: resolved.dir.to_string_lossy().into_owned(),

@@ -546,6 +546,10 @@ export interface PlayerCfg {
 	/// 配信切断時に自動再接続するか。既定 false (= 観察モード)。
 	/// 詳細は src-tauri/src/player/engine.rs。
 	auto_reconnect: boolean;
+	/// 再生開始前 / 途切れ後に溜めるバッファ量 (秒)。0 = 低遅延優先 (既定)。
+	/// 不安定な配信で増やすと、遅延と引き換えに途切れにくくなる。
+	/// ブラウザ版は pst-server.toml の `[player] buffer_sec`。
+	buffer_sec: number;
 	/// チャンネルごとの音量記憶。
 	channel_volumes: ChannelVolume[];
 }
@@ -707,6 +711,7 @@ interface ServerConfigResponse {
 	favorites?: FavoritesCfg;
 	yp?: YpCfg;
 	bbs?: { default_name?: string; default_mail?: string };
+	player?: { buffer_sec?: number };
 }
 
 /** pst-server のサーバ用 config を、ブラウザのハブが期待する Config 形へ
@@ -744,6 +749,7 @@ function browserConfig(s: ServerConfigResponse): Config {
 			recording_dir: '',
 			recording_ext: '',
 			auto_reconnect: false,
+			buffer_sec: s.player?.buffer_sec ?? 0,
 			channel_volumes: [],
 		},
 		favorites: s.favorites ?? { rules: [] },
