@@ -820,6 +820,10 @@ export interface PlayerStatus {
 	height: number | null;
 	timePos: number | null;
 	paused: boolean | null;
+	/// mpv がバッファ待ちで再生を止めている (paused-for-cache)。
+	buffering: boolean | null;
+	/// 先読み済みの秒数 (demuxer-cache-duration)。
+	cacheSec: number | null;
 }
 
 export async function playerLoad(url: string): Promise<void> {

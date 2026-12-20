@@ -57,12 +57,19 @@ pub fn player_set_mute(mute: bool, engine: State<'_, PlayerEngine>) -> Result<()
 }
 
 #[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PlayerStatus {
     pub fps: Option<f64>,
     pub width: Option<i64>,
     pub height: Option<i64>,
     pub time_pos: Option<f64>,
     pub paused: Option<bool>,
+    /// mpv がバッファ待ちで再生を止めている (`paused-for-cache`)。
+    /// 再生開始前の溜め (`cache-pause-initial`) と途切れ後の溜め直しの
+    /// 両方で true になる。
+    pub buffering: Option<bool>,
+    /// 先読み済みの秒数 (`demuxer-cache-duration`)。
+    pub cache_sec: Option<f64>,
 }
 
 /// Attach the libmpv player to a dedicated child window that only covers
@@ -217,5 +224,7 @@ pub fn player_status(engine: State<'_, PlayerEngine>) -> PlayerStatus {
         height: engine.get_property::<i64>("video-params/h"),
         time_pos: engine.get_property::<f64>("time-pos"),
         paused: engine.get_property::<bool>("pause"),
+        buffering: engine.get_property::<bool>("paused-for-cache"),
+        cache_sec: engine.get_property::<f64>("demuxer-cache-duration"),
     }
 }
