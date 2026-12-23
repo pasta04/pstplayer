@@ -468,6 +468,8 @@
 	<title>PSTPlayer · 設定</title>
 </svelte:head>
 
+<!-- 注意: 入力欄より前に置く場合、<label> には必ず for を付ける。無いと label が
+     先にあるこのボタンに結び付き、項目名のタップで説明が開いてしまう。 -->
 {#snippet help(text: string)}
 	<button
 		type="button"
@@ -692,9 +694,10 @@
 							<option value="none">何もしない</option>
 						</select>
 					</label>
-					<label>
+					<label for="pst-server-url">
 						<span class="name">pst-server URL{@render help(HELP.pstServer)}</span>
 						<input
+							id="pst-server-url"
 							type="text"
 							placeholder="http://localhost:8080/"
 							value={cfg.hub?.pst_server_url ?? ''}
@@ -707,9 +710,14 @@
 					<input type="checkbox" bind:checked={cfg.recording.enabled} />
 					録画を有効にする
 				</label>
-				<label>
+				<label for="recording-dir">
 					<span class="name">保存先{@render help(HELP.recordingDir)}</span>
-					<input type="text" bind:value={cfg.recording.dir} placeholder="/mnt/hdd/recordings" />
+					<input
+						id="recording-dir"
+						type="text"
+						bind:value={cfg.recording.dir}
+						placeholder="/mnt/hdd/recordings"
+					/>
 				</label>
 				<label>
 					拡張子
@@ -766,9 +774,10 @@
 					{/if}
 				{/if}
 			{:else if tab === 'player'}
-				<label>
+				<label for="buffer-sec">
 					<span class="name">再生バッファ (秒){@render help(HELP.buffer)}</span>
 					<input
+						id="buffer-sec"
 						type="number"
 						min="0"
 						max={MAX_BUFFER_SEC}
@@ -781,11 +790,12 @@
 						初期音量 (0-100)
 						<input type="number" min="0" max="100" bind:value={cfg.player.volume} />
 					</label>
-					<label>
+					<label for="snapshot-dir">
 						<span class="name"
 							>スナップショットの保存先{@render help(`現在の保存先: ${snapshotPreview}`)}</span
 						>
 						<input
+							id="snapshot-dir"
 							type="text"
 							bind:value={cfg.player.snapshot_dir}
 							placeholder="(空 = exe 配下の snapshot/)"
@@ -799,10 +809,11 @@
 							<option value="jpg">JPEG</option>
 						</select>
 					</label>
-					<label>
+					<label for="player-recording-dir">
 						<span class="name">録画の保存先{@render help(`現在の保存先: ${recordingPreview}`)}</span
 						>
 						<input
+							id="player-recording-dir"
 							type="text"
 							bind:value={cfg.player.recording_dir}
 							placeholder="(空 = exe 配下の recordings/)"
