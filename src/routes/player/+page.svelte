@@ -91,8 +91,7 @@
 			const list = await serverRecordList('');
 			if (recordBusy) return;
 			const now = list.some((r) => r.channel_id === id.toLowerCase());
-			if (recording && !now)
-				recordError = '録画が終了しました (停止操作・配信の終了・接続失敗など)';
+			if (recording && !now) recordError = '録画が終了しました';
 			recording = now;
 		} catch {
 			/* 一時的な通信失敗。次の周期で取り直す */

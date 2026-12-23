@@ -114,8 +114,7 @@ impl RecordingState {
             return Err(ApiError {
                 status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 code: "recording_disabled",
-                message: "録画機能が無効です。設定 → 録画 で有効にしてください ([recording] enabled = false)"
-                    .into(),
+                message: "録画機能が無効です。設定 → 録画 で有効にしてください".into(),
             });
         }
         let dir = rec_cfg.dir.trim();
@@ -123,8 +122,7 @@ impl RecordingState {
             return Err(ApiError {
                 status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 code: "recording_disabled",
-                message: "録画の保存先が未設定です。設定 → 録画 で指定してください ([recording] dir が空)"
-                    .into(),
+                message: "録画の保存先が未設定です。設定 → 録画 で指定してください".into(),
             });
         }
         let max = if rec_cfg.max_concurrent == 0 {
