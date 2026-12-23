@@ -206,3 +206,66 @@ async fn auto_records_channels_listed_only_on_yp() {
     assert_eq!(status, 200);
     s.shutdown();
 }
+
+/// 録画中に PeerCast 側で切断されても、繋ぎ直して続きを新しいファイルに録る。
+/// 停止操作だけが録画を終わらせる。
+#[tokio::test]
+async fn resumes_after_upstream_disconnect() {
+    let tmp = TempDir::new("resume");
+    // 切断用の合図。進むたびに、その時点の接続をすべて閉じる。
+    let (cut, cut_rx) = tokio::sync::watch::channel(0);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = Router::new()
+        .route(
+            "/pls/:id",
+            get(move || async move {
+                format!("[playlist]\nFile1=http://127.0.0.1:{port}/stream/{ID}.flv\n")
+            }),
+        )
+        .route(
+            "/stream/:id",
+            get(move || {
+                let mut rx = cut_rx.clone();
+                rx.mark_unchanged();
+                async move {
+                    let data = futures_util::stream::repeat(()).then(|_| async {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Ok::<_, std::io::Error>("FLV".repeat(400))
+                    });
+                    Body::from_stream(data.take_until(async move {
+                        let _ = rx.changed().await;
+                    }))
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let s = server(port, &tmp.0).await;
+    let (status, first) = post(&s, "api/record/start", json!({"id": ID, "name": "x"})).await;
+    assert_eq!(status, 200, "{first}");
+    let sizes = || -> Vec<u64> {
+        std::fs::read_dir(&tmp.0)
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .collect()
+    };
+    wait_until("first file", || sizes().iter().any(|n| *n > 5000)).await;
+
+    cut.send(1).unwrap();
+    wait_until("resumed in a second file", || {
+        sizes().iter().filter(|n| **n > 5000).count() == 2
+    })
+    .await;
+    let now = list(&s).await;
+    assert_eq!(now.len(), 1, "録画中のまま続く");
+    assert_ne!(now[0]["path"], first["path"], "表示は今のファイルを指す");
+
+    // 切れている間に止めたら、繋ぎ直さない。
+    cut.send(2).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    post(&s, "api/record/stop", json!({"id": ID})).await;
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert!(list(&s).await.is_empty());
+    assert_eq!(sizes().len(), 2);
+    s.shutdown();
+}

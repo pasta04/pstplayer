@@ -9,15 +9,22 @@
 //!   `snapshot::make_filename` と同じ規則)。
 //! * ディスク書き込みは録画タスクが直接 `tokio::fs::File::write_all` で
 //!   行う。ユーザー意図の write なので SD カード保護方針と矛盾しない。
+//! * 停止操作以外で上流が切れたら (視聴をやめた拍子に PeerCast 側で切断
+//!   した、中継が落ちた等)、繋ぎ直して録画を続ける。FLV は途中に別の
+//!   ヘッダが入ると再生できないプレイヤーが多いので、続きは新しい
+//!   ファイルに書く。
 //! * stop は `JoinHandle::abort()` で即時切る。FLV/MKV は途中で切れても
 //!   多くのプレイヤーで再生可能。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
+use pst_core::config::schema::YpSource;
+use pst_core::peercast::yp::fetch_indexes;
 use pst_core::snapshot::make_filename;
 use pst_core::util::http::STREAM_CLIENT;
 use serde::Serialize;
@@ -33,6 +40,19 @@ const DEFAULT_MAX_CONCURRENT: u32 = 8;
 /// 次の配信からまた自動録画する。YP の一時的な取得失敗で再開しないための幅。
 const HOLD_AFTER_GONE: Duration = Duration::from_secs(300);
 
+/// この時間データが来なければ切れたとみなして繋ぎ直す。
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// 最後にまともに受信してからこの時間繋ぎ直せなければ、配信終了とみなす。
+const GIVE_UP_AFTER: Duration = Duration::from_secs(180);
+/// 繋ぎ直しの待ち時間 (秒)。最後の値を繰り返す。
+const RETRY_DELAYS: [u64; 4] = [1, 2, 5, 10];
+/// 繋ぎ直した接続を「復帰した」とみなす最短の受信時間。終わった配信に
+/// 繋ぐとヘッダだけ返して閉じる実装があり、それで諦め時間が延び続けるのを
+/// 防ぐ。
+const MIN_RESUMED: Duration = Duration::from_secs(3);
+/// 繋ぎ直しで出来たこれ未満のファイルは、ヘッダだけなので消す。
+const MIN_RESUMED_BYTES: u64 = 4096;
+
 /// AppState に Arc で持たせる録画タスク群の状態。
 #[derive(Default)]
 pub struct RecordingState {
@@ -45,11 +65,12 @@ pub struct RecordingState {
 }
 
 pub struct RecordingTask {
-    pub path: PathBuf,
+    /// 今書いているファイル。繋ぎ直すと次のファイルに変わる。
+    pub path: Arc<std::sync::Mutex<PathBuf>>,
     pub channel_name: String,
     /// graceful 停止用フラグ。stop() で true にセットすると、録画ループは
     /// 次のチャンク境界で抜けて file.flush() してから終了する。
-    pub stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    pub stop_flag: Arc<AtomicBool>,
     /// 監視 / fallback abort 用ハンドル。
     pub handle: tokio::task::JoinHandle<()>,
 }
@@ -78,7 +99,7 @@ impl RecordingState {
             .map(|(id, t)| RecordingEntry {
                 channel_id: id.clone(),
                 channel_name: t.channel_name.clone(),
-                path: t.path.to_string_lossy().into_owned(),
+                path: t.path.lock().unwrap().to_string_lossy().into_owned(),
             })
             .collect();
         recordings.sort_by(|a, b| a.channel_id.cmp(&b.channel_id));
@@ -153,7 +174,7 @@ impl RecordingState {
         let channel_id = channel_id.to_ascii_lowercase();
         // クリティカルセクションを短く保つため、必要な設定だけ clone
         // してから RwLock を解放する。
-        let (rec_cfg, peercast_host, peercast_port, auth_user, auth_pass) = {
+        let (rec_cfg, peercast_host, peercast_port, auth_user, auth_pass, yp_sources) = {
             let cfg = state.cfg.read().await;
             (
                 cfg.recording.clone(),
@@ -161,6 +182,7 @@ impl RecordingState {
                 cfg.peercast.port,
                 cfg.peercast.auth_user.clone(),
                 cfg.peercast.auth_pass.clone(),
+                cfg.yp.sources.clone(),
             )
         };
         if !rec_cfg.enabled {
@@ -193,22 +215,10 @@ impl RecordingState {
             })?;
         let raw_ext = rec_cfg.ext.trim().trim_start_matches('.');
         let ext = if raw_ext.is_empty() { "flv" } else { raw_ext };
-        let filename = make_filename(&channel_name, ext);
-        // 同じファイル名のパスが既に存在する場合は `_2` `_3` ... を
-        // 付けて衝突回避。stop()→start() を 500ms 以内に同 channel_id で
-        // 連打した時、graceful shutdown 中の旧録画がまだ flush 中で
-        // ファイル inode が生きているため、新規 File::create で truncate
-        // すると旧データが消える。秒精度のタイムスタンプだと衝突しやすい
-        // のでファイル単位で uniqueness を保証する。
-        let path = {
-            let mut p = dir.join(&filename);
-            let mut counter = 2;
-            while p.exists() && counter < 100 {
-                let base = filename.trim_end_matches(&format!(".{ext}"));
-                p = dir.join(format!("{base}_{counter}.{ext}"));
-                counter += 1;
-            }
-            p
+        let output = Output {
+            dir,
+            name: channel_name.clone(),
+            ext: ext.to_string(),
         };
 
         let mut guard = self.inner.lock().await;
@@ -233,40 +243,33 @@ impl RecordingState {
         // 作っていたため、権限不足 (Linux で systemd の User= が書けない
         // マウント先を指定した等) でも「開始成功」を返し、録画中表示が
         // 黙って消えるだけだった。
-        let file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .await
-            .map_err(|e| ApiError {
-                status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                code: "recording_file_create_failed",
-                message: format!("録画ファイルを作れません ({}): {e}", path.display()),
-            })?;
+        let (file, path) = output.create().await.map_err(|e| ApiError {
+            status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            code: "recording_file_create_failed",
+            message: format!("録画ファイルを作れません ({}): {e}", output.dir.display()),
+        })?;
 
-        // 視聴 (viewer) と同じ経路でストリーム URL を得る: まず
-        // `/pls/{id}?tip=` を取得し、プレイリストが指すストリーム URL に
-        // 接続する。`/stream/{id}.{ext}?tip=` の直叩きは PeerCast 実装に
-        // よっては チャンネル join が始まらず無応答のままブロックする
-        // (実機 QA: 録画のみ が recordings/ に何も書かずハングした)。
-        let pls_url = pst_core::peercast::url::build_pls_url(
-            &peercast_host,
-            peercast_port,
-            &channel_id,
-            tip.as_deref(),
-        );
-        let path_for_task = path.clone();
-        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let source = Source {
+            host: peercast_host,
+            port: peercast_port,
+            channel_id: channel_id.clone(),
+            tip,
+            auth_user,
+            auth_pass,
+            yp_sources,
+        };
+        let shared_path = Arc::new(std::sync::Mutex::new(path.clone()));
+        let path_for_task = shared_path.clone();
+        let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_task = stop_flag.clone();
         let inner_for_task = Arc::clone(&self.inner);
         let cid_for_task = channel_id.clone();
         let flag_for_cleanup = stop_flag.clone();
         let handle = tokio::spawn(async move {
-            if let Err(e) = run_recording(pls_url, file, auth_user, auth_pass, stop_flag_task).await
+            if let Err(e) = run_recording(source, output, file, path_for_task, stop_flag_task).await
             {
                 eprintln!("recording task failed: {e}");
             }
-            remove_if_empty(&path_for_task).await;
             // タスク終了時に自分のエントリを片付ける (stop() 経由なら既に
             // 無い)。接続失敗のまま放置すると「録画中」表示が残り続ける。
             let mut g = inner_for_task.lock().await;
@@ -278,7 +281,7 @@ impl RecordingState {
         });
 
         let task = RecordingTask {
-            path: path.clone(),
+            path: shared_path,
             channel_name: channel_name.clone(),
             stop_flag,
             handle,
@@ -300,8 +303,7 @@ impl RecordingState {
     pub async fn stop(&self, channel_id: &str) -> bool {
         let mut guard = self.inner.lock().await;
         if let Some(task) = guard.remove(&channel_id.to_ascii_lowercase()) {
-            task.stop_flag
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            task.stop_flag.store(true, Ordering::SeqCst);
             // graceful 完了を待ってから abort。is_finished() を見て、
             // 既に graceful 終了済みなら abort は no-op。disk I/O 遅延で
             // flush に時間がかかる場合に途中で abort して flush 中断する
@@ -321,14 +323,15 @@ async fn abort_after_grace(mut task: RecordingTask) {
     if tokio::time::timeout(grace, &mut task.handle).await.is_err() {
         task.handle.abort();
         let _ = (&mut task.handle).await;
-        remove_if_empty(&task.path).await;
+        let path = task.path.lock().unwrap().clone();
+        remove_if_smaller(&path, 1).await;
     }
 }
 
-/// 1 バイトも書けなかった録画 (配信に繋がらなかった等) のファイルを消す。
-async fn remove_if_empty(path: &Path) {
+/// `min` バイトに満たない (= 中身が無い) 録画ファイルを消す。
+async fn remove_if_smaller(path: &Path, min: u64) {
     if let Ok(meta) = tokio::fs::metadata(path).await {
-        if meta.is_file() && meta.len() == 0 {
+        if meta.is_file() && meta.len() < min {
             let _ = tokio::fs::remove_file(path).await;
         }
     }
@@ -348,52 +351,221 @@ fn expand_home(dir: &str) -> PathBuf {
     }
 }
 
-/// PeerCast の生 stream を 1 本受けて開いた `file` に書き出す。エラーは
-/// 呼び出し側で `eprintln!` される (録画タスクは abort/終了するだけ)。
+/// 録画ファイルの置き場所と名前。
+struct Output {
+    dir: PathBuf,
+    name: String,
+    ext: String,
+}
+
+impl Output {
+    /// 新しい録画ファイルを作る。ファイル名は秒精度なので、停止直後の再開
+    /// などで重なりうる。書きかけの前のファイルを潰さないよう、既にあれば
+    /// `_2` `_3` ... を付ける。
+    async fn create(&self) -> std::io::Result<(tokio::fs::File, PathBuf)> {
+        let filename = make_filename(&self.name, &self.ext);
+        let base = filename.trim_end_matches(&format!(".{}", self.ext));
+        let mut path = self.dir.join(&filename);
+        let mut counter = 2;
+        loop {
+            let opened = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .await;
+            match opened {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && counter < 100 => {
+                    path = self.dir.join(format!("{base}_{counter}.{}", self.ext));
+                    counter += 1;
+                }
+                other => return other.map(|f| (f, path)),
+            }
+        }
+    }
+}
+
+/// 録画する配信と、その繋ぎ先。
+struct Source {
+    host: String,
+    port: u16,
+    channel_id: String,
+    tip: Option<String>,
+    auth_user: Option<String>,
+    auth_pass: Option<String>,
+    yp_sources: Vec<YpSource>,
+}
+
+impl Source {
+    /// 視聴 (viewer) と同じ経路でストリームに繋ぐ: まず `/pls/{id}?tip=` を
+    /// 取得し、プレイリストが指すストリーム URL に接続する。
+    /// `/stream/{id}.{ext}?tip=` の直叩きは PeerCast 実装によってはチャンネル
+    /// join が始まらず無応答のままブロックする (実機 QA: 録画のみ が
+    /// recordings/ に何も書かずハングした)。
+    async fn connect(&self) -> Result<reqwest::Response, String> {
+        let pls_url = pst_core::peercast::url::build_pls_url(
+            &self.host,
+            self.port,
+            &self.channel_id,
+            self.tip.as_deref(),
+        );
+        let upstream = pst_core::peercast::client::resolve_stream_url(&pls_url)
+            .await
+            .map_err(|e| format!("resolve stream url: {e}"))?;
+        // 録画は何時間でも続く可能性があるため total timeout の無い
+        // STREAM_CLIENT を使う (CLIENT の 5 秒 total timeout を使うと
+        // 録画が必ず 5 秒で切断される)。接続 (ヘッダ受信) までは
+        // タイムアウトを張り、チャンネルに繋がらないまま「録画中」で
+        // ハングし続けるのを防ぐ。
+        let mut req = STREAM_CLIENT.get(&upstream);
+        if let (Some(u), Some(p)) = (self.auth_user.as_deref(), self.auth_pass.as_deref()) {
+            if !u.is_empty() {
+                req = req.basic_auth(u, Some(p));
+            }
+        }
+        let resp = tokio::time::timeout(Duration::from_secs(45), req.send())
+            .await
+            .map_err(|_| "upstream connect timed out (45s)".to_string())?
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("upstream returned {}", resp.status()));
+        }
+        Ok(resp)
+    }
+
+    /// tip を知らなければ YP から補う。PeerCast で切断されたチャンネルは
+    /// リレー情報ごと消えるので、tip 無しでは繋ぎ直せないことがある。
+    async fn fill_tip(&mut self) {
+        if self.tip.is_some() {
+            return;
+        }
+        self.tip = fetch_indexes(&self.yp_sources)
+            .await
+            .entries
+            .into_iter()
+            .find(|e| e.id.eq_ignore_ascii_case(&self.channel_id) && !e.tip.is_empty())
+            .map(|e| e.tip);
+    }
+}
+
+/// 1 回の接続の終わり方。
+enum SessionEnd {
+    /// 停止操作。
+    Stopped,
+    /// 上流が切れた。`received` は受信できていた時間 (None = 受信なし)。
+    Lost {
+        received: Option<Duration>,
+        reason: String,
+    },
+}
+
+/// 停止されるか、配信が終わるまで録画する。上流が切れたら繋ぎ直して新しい
+/// ファイルに続ける。`Err` は続けられない失敗 (一度も受信できなかった /
+/// ディスクに書けない)。
 ///
 /// `stop_flag` が外部から true にされたら、次のチャンク境界で抜けて
 /// `file.flush()` してから戻る (graceful shutdown)。これで FLV/MKV
 /// の writer buffer が確実に flush され、途中切断によるファイル末尾
 /// 欠損を最小化する。
 async fn run_recording(
-    pls_url: String,
-    mut file: tokio::fs::File,
-    auth_user: Option<String>,
-    auth_pass: Option<String>,
-    stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    mut source: Source,
+    output: Output,
+    file: tokio::fs::File,
+    path: Arc<std::sync::Mutex<PathBuf>>,
+    stop_flag: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    // プレイリスト経由でストリーム URL を解決する (視聴と同じ join 経路)。
-    let upstream = pst_core::peercast::client::resolve_stream_url(&pls_url)
-        .await
-        .map_err(|e| format!("resolve stream url: {e}"))?;
-    // 録画は何時間でも続く可能性があるため total timeout の無い
-    // STREAM_CLIENT を使う (CLIENT の 5 秒 total timeout を使うと
-    // 録画が必ず 5 秒で切断される)。接続 (ヘッダ受信) までは
-    // タイムアウトを張り、チャンネルに繋がらないまま「録画中」で
-    // ハングし続けるのを防ぐ。
-    let mut req = STREAM_CLIENT.get(&upstream);
-    if let (Some(u), Some(p)) = (auth_user.as_deref(), auth_pass.as_deref()) {
-        if !u.is_empty() {
-            req = req.basic_auth(u, Some(p));
+    let mut file = Some(file);
+    let mut last_good: Option<Instant> = None;
+    let mut attempt = 0;
+    loop {
+        let resumed = last_good.is_some();
+        let end = record_session(&source, &output, &mut file, &path, &stop_flag).await;
+        // ファイルを閉じてから中身を確かめる。次の接続では、データが届いて
+        // から新しいファイルを作る。
+        if file.take().is_some() {
+            let min = if resumed { MIN_RESUMED_BYTES } else { 1 };
+            let current = path.lock().unwrap().clone();
+            remove_if_smaller(&current, min).await;
         }
+        let (received, reason) = match end? {
+            SessionEnd::Stopped => return Ok(()),
+            SessionEnd::Lost { received, reason } => (received, reason),
+        };
+        if received.is_some_and(|d| !resumed || d >= MIN_RESUMED) {
+            last_good = Some(Instant::now());
+            attempt = 0;
+        }
+        let Some(good_at) = last_good else {
+            return Err(reason);
+        };
+        if good_at.elapsed() >= GIVE_UP_AFTER {
+            tracing::info!("recording finished: id={} ({reason})", source.channel_id);
+            return Ok(());
+        }
+        let delay = RETRY_DELAYS[attempt.min(RETRY_DELAYS.len() - 1)];
+        attempt += 1;
+        tracing::warn!(
+            "recording interrupted: id={} ({reason}), reconnecting in {delay}s",
+            source.channel_id
+        );
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        if stop_flag.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        source.fill_tip().await;
     }
-    let resp = tokio::time::timeout(std::time::Duration::from_secs(45), req.send())
-        .await
-        .map_err(|_| "upstream connect timed out (45s)".to_string())?
-        .map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("upstream returned {}", resp.status()));
-    }
+}
+
+/// 1 回ぶんの接続を、切れるか停止されるまで書き出す。`Err` はディスクの失敗。
+async fn record_session(
+    source: &Source,
+    output: &Output,
+    file: &mut Option<tokio::fs::File>,
+    path: &std::sync::Mutex<PathBuf>,
+    stop_flag: &AtomicBool,
+) -> Result<SessionEnd, String> {
+    let resp = match source.connect().await {
+        Ok(r) => r,
+        Err(reason) => {
+            return Ok(SessionEnd::Lost {
+                received: None,
+                reason,
+            })
+        }
+    };
     let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        if stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
-            break;
+    let mut first: Option<Instant> = None;
+    let mut last = Instant::now();
+    let reason = loop {
+        let chunk = match tokio::time::timeout(STALL_TIMEOUT, stream.next()).await {
+            Err(_) => break "no data from upstream".to_string(),
+            Ok(None) => break "upstream closed".to_string(),
+            Ok(Some(Err(e))) => break e.to_string(),
+            Ok(Some(Ok(bytes))) => bytes,
+        };
+        if stop_flag.load(Ordering::SeqCst) {
+            break String::new();
         }
-        let bytes = chunk.map_err(|e| e.to_string())?;
-        file.write_all(&bytes).await.map_err(|e| e.to_string())?;
+        if file.is_none() {
+            let (f, p) = output.create().await.map_err(|e| e.to_string())?;
+            *path.lock().unwrap() = p;
+            *file = Some(f);
+        }
+        if let Some(f) = file.as_mut() {
+            f.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        }
+        last = Instant::now();
+        first.get_or_insert(last);
+    };
+    if let Some(f) = file.as_mut() {
+        f.flush().await.map_err(|e| e.to_string())?;
     }
-    file.flush().await.map_err(|e| e.to_string())?;
-    Ok(())
+    if stop_flag.load(Ordering::SeqCst) {
+        return Ok(SessionEnd::Stopped);
+    }
+    Ok(SessionEnd::Lost {
+        received: first.map(|t| last - t),
+        reason,
+    })
 }
 
 #[cfg(test)]
