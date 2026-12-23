@@ -91,6 +91,16 @@ async fn post(s: &EmbeddedServer, path: &str, body: Value) -> (u16, Value) {
     (r.status().as_u16(), r.json().await.unwrap())
 }
 
+/// `dir` にある各ファイルのサイズ。Windows では書き込み中のファイルの
+/// `DirEntry::metadata` が古いサイズを返すので、パスから取り直す。
+fn sizes(dir: &Path) -> Vec<u64> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| std::fs::metadata(e.unwrap().path()).ok())
+        .map(|m| m.len())
+        .collect()
+}
+
 async fn wait_until(what: &str, f: impl Fn() -> bool) {
     for _ in 0..200 {
         if f() {
@@ -189,8 +199,8 @@ async fn auto_records_channels_listed_only_on_yp() {
         .await
         .unwrap();
 
-    let files = || std::fs::read_dir(&tmp.0).unwrap().count();
-    wait_until("auto start", || files() > 0).await;
+    // 受信前に止めると空ファイルとして消えるので、データが届くまで待つ。
+    wait_until("auto start", || sizes(&tmp.0).iter().any(|n| *n > 0)).await;
     let list = list(&s).await;
     assert_eq!(list.len(), 1, "{list:?}");
     assert_eq!(list[0]["channel_id"], ID.to_ascii_lowercase());
@@ -199,7 +209,7 @@ async fn auto_records_channels_listed_only_on_yp() {
     assert_eq!(body["stopped"], 1);
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert!(self::list(&s).await.is_empty(), "手で止めたら再開しない");
-    assert_eq!(files(), 1);
+    assert_eq!(sizes(&tmp.0).len(), 1);
 
     // 手動での録画開始はできる。
     let (status, _) = post(&s, "api/record/start", json!({"id": ID, "name": "x"})).await;
@@ -243,12 +253,7 @@ async fn resumes_after_upstream_disconnect() {
     let s = server(port, &tmp.0).await;
     let (status, first) = post(&s, "api/record/start", json!({"id": ID, "name": "x"})).await;
     assert_eq!(status, 200, "{first}");
-    let sizes = || -> Vec<u64> {
-        std::fs::read_dir(&tmp.0)
-            .unwrap()
-            .map(|e| e.unwrap().metadata().unwrap().len())
-            .collect()
-    };
+    let sizes = || sizes(&tmp.0);
     wait_until("first file", || sizes().iter().any(|n| *n > 5000)).await;
 
     cut.send(1).unwrap();
