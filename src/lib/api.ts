@@ -316,7 +316,12 @@ export async function spawnViewer(
 /// 現在「視聴中」(= single_instance ロックが生きている) チャンネル ID
 /// の配列。ハブ画面で「視聴中」タブを描くのに使う。
 export async function listActiveViewers(): Promise<string[]> {
-	return call<string[]>('list_active_viewers');
+	return dual(
+		() => call<string[]>('list_active_viewers'),
+		// ブラウザには視聴ウィンドウの概念が無い。例外にすると、呼び出し側
+		// (ハブの refreshWatching) が続けて行う録画一覧の更新まで止まる。
+		async () => [],
+	);
 }
 
 /// 指定 channel_id の視聴ウィンドウを閉じる。
@@ -627,7 +632,18 @@ export interface HubCfg {
 	pst_server_url: string;
 }
 
+/** pst-server の `[recording]`。デスクトップ版の録画設定は PlayerCfg 側。 */
+export interface ServerRecordingCfg {
+	enabled: boolean;
+	dir: string;
+	ext: string;
+	/** 同時録画の上限。0 = 既定 (8)。 */
+	max_concurrent: number;
+}
+
 export interface Config {
+	/// ブラウザ (pst-server) のときだけ入る。
+	recording?: ServerRecordingCfg;
 	peercast: PeerCastConfig;
 	bbs: BbsConfig;
 	player: PlayerCfg;
@@ -712,6 +728,7 @@ interface ServerConfigResponse {
 	yp?: YpCfg;
 	bbs?: { default_name?: string; default_mail?: string };
 	player?: { buffer_sec?: number };
+	recording?: Partial<ServerRecordingCfg>;
 }
 
 /** pst-server のサーバ用 config を、ブラウザのハブが期待する Config 形へ
@@ -751,6 +768,12 @@ function browserConfig(s: ServerConfigResponse): Config {
 			auto_reconnect: false,
 			buffer_sec: s.player?.buffer_sec ?? 0,
 			channel_volumes: [],
+		},
+		recording: {
+			enabled: s.recording?.enabled ?? false,
+			dir: s.recording?.dir ?? '',
+			ext: s.recording?.ext ?? '',
+			max_concurrent: s.recording?.max_concurrent ?? 0,
 		},
 		favorites: s.favorites ?? { rules: [] },
 		yp: s.yp ?? { sources: [] },

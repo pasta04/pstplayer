@@ -415,6 +415,7 @@ pst-server が無くても完結する。
 
 - 自動録画の対象を「getChannels (紐付け先 PeerCast にいるもの)」だけに
   するか、「YP 取得結果 (peercast.yp_url) も含む」かをユーザーに確認
+  → 決定: 登録 YP (`[[yp.sources]]`) も含める (視聴していなくても録画)
 - 配信終了の判定方法 (channel が消えた = 1 回でも、grace = 60 秒で
   再出現を待つか) の閾値
 - Desktop の複数ウィンドウ間で BBS Cookie / 設定 / ホットキーをどこ

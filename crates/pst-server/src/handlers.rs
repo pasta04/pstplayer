@@ -230,6 +230,7 @@ pub async fn record_start(
     State(s): State<AppState>,
     Json(b): Json<RecordStart>,
 ) -> ApiResult<Json<crate::recording::RecordingEntry>> {
+    s.recording.release_hold(&b.id).await;
     let entry = s.recording.start(&s, b.id, b.name, b.tip).await?;
     Ok(Json(entry))
 }
@@ -250,16 +251,7 @@ pub async fn record_stop(
     State(s): State<AppState>,
     Json(b): Json<RecordStop>,
 ) -> Json<RecordStopResp> {
-    let stopped = match b.id {
-        Some(id) => {
-            if s.recording.stop(&id).await {
-                1
-            } else {
-                0
-            }
-        }
-        None => s.recording.stop_all().await,
-    };
+    let stopped = s.recording.stop_by_user(b.id.as_deref()).await;
     Json(RecordStopResp { stopped })
 }
 

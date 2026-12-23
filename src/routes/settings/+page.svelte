@@ -31,9 +31,9 @@
 	// プレイヤー / ショートカット、ウィンドウ操作、イベント連携) を隠し、
 	// 保存は pst-server の PUT /api/config に向ける。
 	const browserMode = !isTauri();
-	let tab = $state<'general' | 'peercast' | 'yp' | 'bbs' | 'player' | 'favorites' | 'hotkeys'>(
-		'general',
-	);
+	let tab = $state<
+		'general' | 'peercast' | 'yp' | 'bbs' | 'player' | 'recording' | 'favorites' | 'hotkeys'
+	>('general');
 	let saving = $state(false);
 
 	// ── ホットキー編集状態 ──────────────────────────────────────
@@ -92,6 +92,29 @@
 		return detectConflicts(hk);
 	});
 	let message = $state<string | null>(null);
+	let helpDialog = $state<HTMLDialogElement | undefined>();
+	let helpText = $state('');
+
+	/// 「?」で出す補足。画面には項目名と入力欄だけを置く。
+	const HELP = {
+		yp: '同じ配信が複数の YP にあるときは、上の YP を優先します。',
+		favorites:
+			'上から順に調べ、最初に一致したルールを使います。\n\n' +
+			'検索パターン: 部分一致。| で区切ると、どれかに一致すれば対象になります。\n' +
+			'非表示: 一覧から外します (YP のタブには表示)。\n' +
+			'ブロック: すべての一覧から外します。\n' +
+			'自動録画: 一致した配信が YP に載ると、視聴していなくても録画します。' +
+			(browserMode ? '「録画」タブで録画を有効にしておきます。' : ''),
+		hotkeys:
+			'「変更」を押してから、割り当てるキーを押します (Esc で取消)。\n' +
+			'Ctrl+1〜9、Alt+1〜7、Esc は変更できません。',
+		pstServer:
+			'空なら内蔵サーバを使います。外部の pst-server を使う場合、お気に入りや YP の設定はそちらと別になります。',
+		recordingDir:
+			'pst-server を動かしているマシンのフォルダを絶対パスで指定します。無ければ作成します。',
+		buffer: '映像がよく止まるときに増やします (目安 5〜15)。その分、遅延が増えます。',
+		reconnect: '配信が途切れたとき、自動でつなぎ直します。',
+	};
 	let configPath = $state<string>('');
 	let theme = $state<Theme>('system');
 	let snapshotPreview = $state<string>('');
@@ -217,15 +240,27 @@
 		return Math.min(n, MAX_BUFFER_SEC);
 	}
 
+	/// 同時録画の上限 (0 = 既定)。空欄や小数はサーバの u32 に入らない。
+	function clampMaxConcurrent(v: unknown): number {
+		const n = Math.round(Number(v));
+		if (!Number.isFinite(n) || n < 0) return 0;
+		return Math.min(n, 64);
+	}
+
 	async function save() {
 		if (!cfg) return;
+		if (browserMode && cfg.recording?.enabled && !cfg.recording.dir.trim()) {
+			tab = 'recording';
+			message = '録画を有効にするには保存先を指定してください。';
+			return;
+		}
 		saving = true;
 		message = null;
 		try {
 			if (browserMode) {
 				// pst-server の生 config を取得し、この画面で編集できる
-				// セクションだけ差し替えて PUT する (server/log/recording 等
-				// の未編集セクションを消さないため)。
+				// セクションだけ差し替えて PUT する (server/log 等の未編集
+				// セクションや項目を消さないため)。
 				const raw = await getServerConfigRaw();
 				const rawPeercast = (raw.peercast as Record<string, unknown> | null) ?? {};
 				raw.peercast = {
@@ -246,8 +281,17 @@
 					...((raw.player as Record<string, unknown> | null) ?? {}),
 					buffer_sec: clampBufferSec(cfg.player.buffer_sec),
 				};
+				if (cfg.recording) {
+					raw.recording = {
+						...((raw.recording as Record<string, unknown> | null) ?? {}),
+						enabled: cfg.recording.enabled,
+						dir: cfg.recording.dir.trim(),
+						ext: cfg.recording.ext.trim(),
+						max_concurrent: clampMaxConcurrent(cfg.recording.max_concurrent),
+					};
+				}
 				await putServerConfigRaw(raw);
-				message = '保存しました (pst-server の設定ファイルに反映)。';
+				message = '保存しました。';
 				return;
 			}
 			cfg.player.buffer_sec = clampBufferSec(cfg.player.buffer_sec);
@@ -425,6 +469,21 @@
 	<title>PSTPlayer · 設定</title>
 </svelte:head>
 
+<!-- 注意: 入力欄より前に置く場合、<label> には必ず for を付ける。無いと label が
+     先にあるこのボタンに結び付き、項目名のタップで説明が開いてしまう。 -->
+{#snippet help(text: string)}
+	<button
+		type="button"
+		class="help"
+		aria-label="説明"
+		onclick={(e) => {
+			e.preventDefault();
+			helpText = text;
+			helpDialog?.showModal();
+		}}>?</button
+	>
+{/snippet}
+
 <svelte:window onkeydown={onCaptureKey} />
 
 <main>
@@ -435,6 +494,9 @@
 			<button class:active={tab === 'yp'} onclick={() => (tab = 'yp')}>YP</button>
 			<button class:active={tab === 'bbs'} onclick={() => (tab = 'bbs')}>BBS</button>
 			<button class:active={tab === 'player'} onclick={() => (tab = 'player')}>プレイヤー</button>
+			{#if cfg.recording}
+				<button class:active={tab === 'recording'} onclick={() => (tab = 'recording')}>録画</button>
+			{/if}
 			<button class:active={tab === 'favorites'} onclick={() => (tab = 'favorites')}>
 				お気に入り
 			</button>
@@ -455,18 +517,15 @@
 						<option value="light">ライト</option>
 					</select>
 				</label>
-				<p class="hint small muted">テーマは即時反映、ブラウザ localStorage に保存されます。</p>
-				<p class="hint">設定ファイル (TOML):</p>
+				<div>設定ファイル</div>
 				<code class="path">{configPath}</code>
-				<p class="hint small">直接編集も可能です。</p>
 				{#if cfg.window && !browserMode}
 					<label class="check">
 						<input type="checkbox" bind:checked={cfg.window.minimize_to_tray} />
-						最小化時にタスクトレイへ格納する (既定: タスクバー)
+						<span class="name"
+							>最小化時にタスクトレイへ格納{@render help('次回起動から反映されます。')}</span
+						>
 					</label>
-					<p class="hint small muted">
-						変更は次回起動から反映されます。タスクトレイのアイコンから復帰できます。
-					</p>
 				{/if}
 			{:else if tab === 'peercast'}
 				<label>
@@ -478,7 +537,7 @@
 					<input type="number" min="1" max="65535" bind:value={cfg.peercast.port} />
 				</label>
 				<fieldset>
-					<legend>Basic 認証 (リモート時のみ)</legend>
+					<legend>Basic 認証</legend>
 					<label>
 						ユーザー
 						<input type="text" bind:value={cfg.peercast.authUser} />
@@ -488,21 +547,21 @@
 						<input type="password" bind:value={cfg.peercast.authPass} />
 					</label>
 				</fieldset>
-				<label>
-					接続タイムアウト (秒)
-					<input type="number" min="1" max="60" bind:value={cfg.peercast.timeoutSec} />
-				</label>
-				<label>
-					YP index.txt URL
-					<input
-						type="url"
-						bind:value={cfg.peercast.ypUrl}
-						placeholder="http://yp.example.invalid/index.txt"
-					/>
-				</label>
-				<p class="hint small muted">
-					YP (Yellow Page) チャンネル一覧の取得先。空にすると YP 機能は無効です。
-				</p>
+				{#if !browserMode}
+					<!-- pst-server の設定には無い項目 (ブラウザでは保存先が無い)。 -->
+					<label>
+						接続タイムアウト (秒)
+						<input type="number" min="1" max="60" bind:value={cfg.peercast.timeoutSec} />
+					</label>
+					<label>
+						YP index.txt URL
+						<input
+							type="url"
+							bind:value={cfg.peercast.ypUrl}
+							placeholder="http://yp.example.invalid/index.txt"
+						/>
+					</label>
+				{/if}
 				{#if cfg.peercast.recentHosts && cfg.peercast.recentHosts.length > 0}
 					<fieldset>
 						<legend>最近使ったホスト</legend>
@@ -520,17 +579,10 @@
 								</li>
 							{/each}
 						</ul>
-						<p class="hint small muted">
-							クリックで上記のホスト / ポート欄に反映されます。保存ボタンで確定。
-						</p>
 					</fieldset>
 				{/if}
 			{:else if tab === 'yp'}
-				<p class="hint small muted">
-					ハブ画面で表示する YP の登録一覧。複数登録できます。同じチャンネルが 複数の YP
-					に出てきた場合は <strong>上にある YP</strong>
-					のものを採用します (= 上ほど優先)。 各 YP の「文字色 / 背景色」はハブ画面で お気に入りルールに当たらない行のデフォルト色になります。
-				</p>
+				<h3>YP{@render help(HELP.yp)}</h3>
 				<table class="favorites">
 					<thead>
 						<tr>
@@ -541,7 +593,6 @@
 							<th title="「すべて」タブに混ぜる">すべて</th>
 							<th title="背景色 (CSS 色)">背景</th>
 							<th title="文字色 (CSS 色)">文字</th>
-							<th title="背景色 + 文字色を重ねた見え方">見本</th>
 							<th></th>
 						</tr>
 					</thead>
@@ -554,9 +605,11 @@
 									src.text_color ? `color:${src.text_color};` : '',
 								].join('')}
 							>
-								<td><input type="text" bind:value={src.name} placeholder="SP" /></td>
-								<td><input type="text" bind:value={src.namespace} /></td>
-								<td>
+								<td data-label="名前"
+									><input type="text" bind:value={src.name} placeholder="SP" /></td
+								>
+								<td data-label="名前空間"><input type="text" bind:value={src.namespace} /></td>
+								<td data-label="URL (index.txt)" class="wide">
 									<input
 										type="text"
 										class="url"
@@ -564,9 +617,13 @@
 										placeholder="http://yp.example/index.txt"
 									/>
 								</td>
-								<td><input type="checkbox" bind:checked={src.show_tab} /></td>
-								<td><input type="checkbox" bind:checked={src.show_in_all} /></td>
-								<td>
+								<td data-label="タブに表示"
+									><input type="checkbox" bind:checked={src.show_tab} /></td
+								>
+								<td data-label="「すべて」に混ぜる"
+									><input type="checkbox" bind:checked={src.show_in_all} /></td
+								>
+								<td data-label="背景色">
 									<input
 										type="text"
 										class="color"
@@ -574,7 +631,7 @@
 										placeholder="#ffffff"
 									/>
 								</td>
-								<td>
+								<td data-label="文字色">
 									<input
 										type="text"
 										class="color"
@@ -592,75 +649,91 @@
 					</tbody>
 				</table>
 				<p>
-					<button type="button" onclick={addYpSource}>＋ YP 追加</button>
-				</p>
-				<p class="hint small muted">
-					旧 <code>peercast.yp_url</code> 単体設定もそのまま残っていますが、こちらに 1 件でも登録するとそちらは無視されます
-					(移行用)。
+					<button type="button" class="add" onclick={addYpSource}>＋ YP 追加</button>
 				</p>
 
-				<h3>ハブ画面の更新間隔</h3>
-				<fieldset>
-					<label>
-						YP 自動再 fetch 間隔 (秒、0 で無効)
-						<input
-							type="number"
-							min="0"
-							max="3600"
-							value={cfg.hub?.refresh_sec ?? 60}
-							oninput={(e) => setHubRefreshSec(Number(e.currentTarget.value))}
-						/>
-					</label>
-					<label>
-						「視聴中」ポーリング間隔 (秒、0 で無効)
-						<input
-							type="number"
-							min="0"
-							max="600"
-							value={cfg.hub?.watching_poll_sec ?? 5}
-							oninput={(e) => setHubWatchingPollSec(Number(e.currentTarget.value))}
-						/>
-					</label>
-					<label>
-						ダブルクリックの動作
-						<select
-							value={cfg.hub?.double_click ?? 'watch'}
-							onchange={(e) => setHubDoubleClick(e.currentTarget.value)}
-						>
-							<option value="watch">視聴 (別ウィンドウで開く)</option>
-							<option value="open_bbs">BBS としてコンタクト URL を開く</option>
-							<option value="open_contact">コンタクト URL をブラウザで開く</option>
-							<option value="none">何もしない</option>
-						</select>
-					</label>
-					<label>
-						ミドルクリックの動作
-						<select
-							value={cfg.hub?.middle_click ?? 'open_bbs'}
-							onchange={(e) => setHubMiddleClick(e.currentTarget.value)}
-						>
-							<option value="watch">視聴 (別ウィンドウで開く)</option>
-							<option value="open_bbs">BBS としてコンタクト URL を開く</option>
-							<option value="open_contact">コンタクト URL をブラウザで開く</option>
-							<option value="none">何もしない</option>
-						</select>
-					</label>
-					<label>
-						pst-server URL (ハブの「🌐 pst-server」ボタンが開く先)
-						<input
-							type="text"
-							placeholder="http://localhost:8080/  (空なら同左を使う)"
-							value={cfg.hub?.pst_server_url ?? ''}
-							oninput={(e) => setPstServerUrl(e.currentTarget.value)}
-						/>
-					</label>
-					<p class="hint small muted">
-						<strong>注意:</strong> pst-server を併用する場合、お気に入りルール / YP ソース /
-						録画設定は <code>config.toml</code> (pstplayer 用) と
-						<code>pst-server.toml</code> で別管理になります。両方で同じ自動録画を したい時は 2 か所に書く必要があります
-						(将来同期検討)。
-					</p>
-				</fieldset>
+				{#if !browserMode}
+					<!-- pst-server の設定には無い項目 (ブラウザでは保存先が無い)。 -->
+					<h3>ハブ画面</h3>
+					<fieldset>
+						<label>
+							YP の更新間隔 (秒、0 で無効)
+							<input
+								type="number"
+								min="0"
+								max="3600"
+								value={cfg.hub?.refresh_sec ?? 60}
+								oninput={(e) => setHubRefreshSec(Number(e.currentTarget.value))}
+							/>
+						</label>
+						<label>
+							「視聴中」の更新間隔 (秒、0 で無効)
+							<input
+								type="number"
+								min="0"
+								max="600"
+								value={cfg.hub?.watching_poll_sec ?? 5}
+								oninput={(e) => setHubWatchingPollSec(Number(e.currentTarget.value))}
+							/>
+						</label>
+						<label>
+							ダブルクリック
+							<select
+								value={cfg.hub?.double_click ?? 'watch'}
+								onchange={(e) => setHubDoubleClick(e.currentTarget.value)}
+							>
+								<option value="watch">視聴 (別ウィンドウで開く)</option>
+								<option value="open_bbs">BBS としてコンタクト URL を開く</option>
+								<option value="open_contact">コンタクト URL をブラウザで開く</option>
+								<option value="none">何もしない</option>
+							</select>
+						</label>
+						<label>
+							ミドルクリック
+							<select
+								value={cfg.hub?.middle_click ?? 'open_bbs'}
+								onchange={(e) => setHubMiddleClick(e.currentTarget.value)}
+							>
+								<option value="watch">視聴 (別ウィンドウで開く)</option>
+								<option value="open_bbs">BBS としてコンタクト URL を開く</option>
+								<option value="open_contact">コンタクト URL をブラウザで開く</option>
+								<option value="none">何もしない</option>
+							</select>
+						</label>
+						<label for="pst-server-url">
+							<span class="name">pst-server URL{@render help(HELP.pstServer)}</span>
+							<input
+								id="pst-server-url"
+								type="text"
+								placeholder="http://localhost:8080/"
+								value={cfg.hub?.pst_server_url ?? ''}
+								oninput={(e) => setPstServerUrl(e.currentTarget.value)}
+							/>
+						</label>
+					</fieldset>
+				{/if}
+			{:else if tab === 'recording' && cfg.recording}
+				<label class="check">
+					<input type="checkbox" bind:checked={cfg.recording.enabled} />
+					録画を有効にする
+				</label>
+				<label for="recording-dir">
+					<span class="name">保存先{@render help(HELP.recordingDir)}</span>
+					<input
+						id="recording-dir"
+						type="text"
+						bind:value={cfg.recording.dir}
+						placeholder="/mnt/hdd/recordings"
+					/>
+				</label>
+				<label>
+					拡張子
+					<input type="text" bind:value={cfg.recording.ext} placeholder="flv" />
+				</label>
+				<label>
+					同時録画の上限 (0 = 8 本)
+					<input type="number" min="0" max="64" bind:value={cfg.recording.max_concurrent} />
+				</label>
 			{:else if tab === 'bbs'}
 				<label>
 					デフォルト名前
@@ -670,12 +743,7 @@
 					デフォルトメール
 					<input type="text" bind:value={cfg.bbs.defaultMail} placeholder="sage" />
 				</label>
-				{#if browserMode}
-					<p class="hint small muted">
-						ブラウザ視聴の書き込み欄には名前 / メール入力欄が無く、上記の既定値が
-						そのまま使われます。
-					</p>
-				{/if}
+				{#if browserMode}{/if}
 				{#if !browserMode}
 					<label>
 						自動更新間隔 (秒)
@@ -684,28 +752,24 @@
 					<label>
 						表示モード
 						<select bind:value={cfg.bbs.displayMode}>
-							<option value="plain">プレーン (タグはエスケープ)</option>
-							<option value="html">HTML (ammonia で whitelist サニタイズ)</option>
+							<option value="plain">プレーン</option>
+							<option value="html">HTML (文字の装飾を表示)</option>
 						</select>
 					</label>
-					<p class="hint small muted">
-						HTML モードは &lt;b&gt; &lt;i&gt; &lt;font color&gt; などの装飾を反映します。 script /
-						img / on*属性などは除去されます。
-					</p>
 					<label>
 						書き込み欄の送信キー
 						<select bind:value={cfg.bbs.submitKey}>
-							<option value="ctrl_enter">Ctrl/Cmd+Enter で送信 (Enter は改行)</option>
-							<option value="shift_enter">Shift+Enter で送信 (Enter は改行)</option>
+							<option value="ctrl_enter">Ctrl/Cmd+Enter</option>
+							<option value="shift_enter">Shift+Enter</option>
 						</select>
 					</label>
 					<label class="check">
 						<input type="checkbox" bind:checked={cfg.bbs.autoscroll} />
-						新着レス到着時に末尾へ自動スクロール (手動スクロール中は一時停止)
+						新着レスへ自動スクロール
 					</label>
 					{#if cfg.bbs.autoscroll}
 						<label>
-							自動スクロール速度 (px/秒・大きいほど速い)
+							スクロール速度 (px/秒)
 							<input
 								type="number"
 								min="100"
@@ -717,9 +781,10 @@
 					{/if}
 				{/if}
 			{:else if tab === 'player'}
-				<label>
-					再生バッファ (秒・0 = 低遅延優先)
+				<label for="buffer-sec">
+					<span class="name">再生バッファ (秒){@render help(HELP.buffer)}</span>
 					<input
+						id="buffer-sec"
 						type="number"
 						min="0"
 						max={MAX_BUFFER_SEC}
@@ -727,85 +792,52 @@
 						bind:value={cfg.player.buffer_sec}
 					/>
 				</label>
-				<p class="hint small muted">
-					不安定な配信で映像が頻繁に止まるときに増やします。再生開始前と、途切れて止まった後に
-					この秒数ぶん溜めてから再生するため、<strong>遅延が増える代わりに途切れにくく</strong>
-					なります (目安 5〜15 秒)。0 なら従来どおりデータが届き次第すぐ再生します。次に配信を 開いたときから反映されます。
-					{#if browserMode}
-						<br />ブラウザ視聴の HLS 再生 (iPhone 等) は元々 ~25 秒の遅延があるため、溜める量は最大
-						15 秒までに抑えます。
-					{/if}
-				</p>
 				{#if !browserMode}
 					<label>
 						初期音量 (0-100)
 						<input type="number" min="0" max="100" bind:value={cfg.player.volume} />
 					</label>
-					<label>
-						スナップショット保存先
+					<label for="snapshot-dir">
+						<span class="name"
+							>スナップショットの保存先{@render help(`現在の保存先: ${snapshotPreview}`)}</span
+						>
 						<input
+							id="snapshot-dir"
 							type="text"
 							bind:value={cfg.player.snapshot_dir}
 							placeholder="(空 = exe 配下の snapshot/)"
 							onblur={refreshSnapshotPreview}
 						/>
 					</label>
-					<p class="hint small muted">現在の解決先: <code class="path">{snapshotPreview}</code></p>
 					<label>
-						形式
+						スナップショットの形式
 						<select bind:value={cfg.player.snapshot_format}>
-							<option value="png">PNG (可逆、推奨)</option>
-							<option value="jpg">JPEG (品質 95)</option>
+							<option value="png">PNG</option>
+							<option value="jpg">JPEG</option>
 						</select>
 					</label>
-					<p class="hint small muted">
-						F2 キーまたは配信画面の右クリック → スナップショット で撮影できます。 ファイル名は <code
-							>YYYYMMDD_HHmmss_チャンネル名.png</code
-						> 形式。
-					</p>
-					<label>
-						録画の保存先
+					<label for="player-recording-dir">
+						<span class="name">録画の保存先{@render help(`現在の保存先: ${recordingPreview}`)}</span
+						>
 						<input
+							id="player-recording-dir"
 							type="text"
 							bind:value={cfg.player.recording_dir}
 							placeholder="(空 = exe 配下の recordings/)"
 							onblur={refreshRecordingPreview}
 						/>
 					</label>
-					<p class="hint small muted">
-						現在の解決先: <code class="path">{recordingPreview}</code>
-					</p>
 					<label>
-						録画ファイル拡張子
-						<input type="text" bind:value={cfg.player.recording_ext} placeholder="(空 = flv)" />
+						録画の拡張子
+						<input type="text" bind:value={cfg.player.recording_ext} placeholder="flv" />
 					</label>
-					<p class="hint small muted">
-						配信画面の右クリック → ⏺ 録画開始 で開始、もう一度押すと停止。 libmpv の stream-record
-						で **再エンコードせず** 元の stream をそのまま書き出します (CPU
-						負荷ほぼゼロ)。拡張子は元コンテナに合わせて指定してください (FLV 配信なら flv、mkv
-						が安全な選択肢)。
-					</p>
-					<label>
+					<label class="check">
 						<input type="checkbox" bind:checked={cfg.player.auto_reconnect} />
-						自動再接続を有効化する
+						<span class="name">自動再接続{@render help(HELP.reconnect)}</span>
 					</label>
-					<p class="hint small muted">
-						配信が途中で切れた時に自動で再接続を試みます (PeerCast はリレー網のため、自分の
-						上流が落ちても配信元は続いていることが多い)。 EOF / ERROR / REDIRECT を区別せず再接続
-						を試み、再接続後 3 秒以内に再切断が <strong>3 回連続</strong> したら配信終了とみなして
-						諦めます。上限 10 試行 / 合計 5 分。指数バックオフ (1, 2, 4, 8, 16, 30, 30, 30, 30, 30
-						秒)。 <br />
-						<strong>OFF 時 (既定):</strong> 観察モード。end_file の reason 値をステータス帯に出すだけで実際の再接続はしません。実機で
-						reason の挙動を確認したら ON に切り替えてください。
-					</p>
 				{/if}
 			{:else if tab === 'favorites'}
-				<p class="hint small muted">
-					各ルールはチャンネル一覧 (YP・PeerCast) に対して上から評価され、最初にマッチした
-					ものが採用されます。検索パターンは部分一致 (大文字小文字無視) で、
-					<code>|</code> 区切りにすると OR (例: <code>へたれ|inatami|vader</code>)。「対象」で
-					チェックしたフィールドの<strong>どれか</strong>に一致すればマッチします。
-				</p>
+				<h3>お気に入りルール{@render help(HELP.favorites)}</h3>
 				<table class="favorites">
 					<thead>
 						<tr>
@@ -828,8 +860,10 @@
 								class:row-ignore={rule.action === 'ignore'}
 								class:row-block={rule.action === 'block'}
 							>
-								<td><input type="text" bind:value={rule.name} placeholder="メイン" /></td>
-								<td class="pattern-cell">
+								<td data-label="名前" class="wide"
+									><input type="text" bind:value={rule.name} placeholder="メイン" /></td
+								>
+								<td data-label="検索パターン" class="pattern-cell wide">
 									<input
 										type="text"
 										bind:value={rule.pattern}
@@ -847,7 +881,7 @@
 										>
 									{/if}
 								</td>
-								<td class="match-fields">
+								<td data-label="対象" class="match-fields wide">
 									<div class="match-grid">
 										<label
 											><input type="checkbox" bind:checked={rule.match_name} />チャンネル名</label
@@ -859,9 +893,13 @@
 										>
 									</div>
 								</td>
-								<td><input type="checkbox" bind:checked={rule.pin_top} /></td>
-								<td><input type="checkbox" bind:checked={rule.auto_record} /></td>
-								<td>
+								<td data-label="⬆ 上位固定"
+									><input type="checkbox" bind:checked={rule.pin_top} /></td
+								>
+								<td data-label="⏺ 自動録画"
+									><input type="checkbox" bind:checked={rule.auto_record} /></td
+								>
+								<td data-label="動作" class="wide">
 									<select
 										bind:value={rule.action}
 										title={'表示 = 通常 + 色付け\n' +
@@ -873,7 +911,7 @@
 										<option value="block">ブロック</option>
 									</select>
 								</td>
-								<td>
+								<td data-label="背景色">
 									<input
 										type="text"
 										class="color"
@@ -881,7 +919,7 @@
 										placeholder="#ff8a3d22"
 									/>
 								</td>
-								<td>
+								<td data-label="文字色">
 									<input
 										type="text"
 										class="color"
@@ -889,7 +927,7 @@
 										placeholder="#000000"
 									/>
 								</td>
-								<td>
+								<td data-label="見本">
 									<!-- 背景色 + 文字色を重ねた見た目のシミュレーション
 									     (PeCaRecorder の「サンプル」相当)。行全体には塗らない。 -->
 									<span
@@ -910,14 +948,10 @@
 					</tbody>
 				</table>
 				<p>
-					<button type="button" onclick={addRule}>＋ ルール追加</button>
+					<button type="button" class="add" onclick={addRule}>＋ ルール追加</button>
 				</p>
 			{:else if tab === 'hotkeys'}
-				<p class="hint small muted">
-					各行の「変更」を押した後、割り当てたいキーを押すとそのまま記録されます (Esc
-					でキャンセル)。Ctrl+1〜9 (サイズ) / Alt+1〜7 (アスペクト比) / Esc (全画面解除)
-					はカスタマイズ不可です。保存ボタンで反映されます。
-				</p>
+				<h3>ショートカット{@render help(HELP.hotkeys)}</h3>
 				<table class="hotkeys">
 					<thead>
 						<tr>
@@ -969,6 +1003,19 @@
 		<p class="muted">設定を読み込み中…</p>
 	{/if}
 </main>
+
+<!-- 補足は常時表示せず「?」から開く。背景のタップ / Esc / ボタンで閉じる。 -->
+<dialog
+	bind:this={helpDialog}
+	onclick={(e) => {
+		if (e.target === helpDialog) helpDialog?.close();
+	}}
+>
+	<div class="help-body">
+		<p>{helpText}</p>
+		<button type="button" class="add" onclick={() => helpDialog?.close()}>閉じる</button>
+	</div>
+</dialog>
 
 <style>
 	:global(html, body) {
@@ -1097,6 +1144,80 @@
 		cursor: default;
 	}
 
+	/* 無指定だと iOS Safari では白い既定ボタンになり、ダークで浮く。 */
+	.add {
+		background: var(--bg-elev);
+		color: inherit;
+		border: 1px solid var(--border-strong);
+		border-radius: 3px;
+		padding: 0.4rem 1rem;
+		cursor: pointer;
+		font-family: inherit;
+	}
+
+	h3 {
+		display: flex;
+		align-items: center;
+		gap: 0.4rem;
+		margin: 0;
+		font-size: 1rem;
+	}
+	.tab p {
+		margin: 0;
+	}
+	.name {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4rem;
+	}
+	.help {
+		position: relative;
+		flex: none;
+		width: 1.35rem;
+		height: 1.35rem;
+		padding: 0;
+		border: 1px solid var(--border-strong);
+		border-radius: 50%;
+		background: transparent;
+		color: var(--fg-dim);
+		font: inherit;
+		font-size: 0.8rem;
+		line-height: 1;
+		cursor: pointer;
+	}
+	/* 見た目は小さいまま、タップ領域だけ広げる。 */
+	.help::after {
+		content: '';
+		position: absolute;
+		inset: -10px;
+	}
+	dialog {
+		max-width: min(26rem, calc(100vw - 2rem));
+		box-sizing: border-box;
+		padding: 0;
+		border: 1px solid var(--border-strong);
+		border-radius: 8px;
+		background: var(--bg-elev);
+		color: var(--fg);
+	}
+	dialog::backdrop {
+		background: rgba(0, 0, 0, 0.5);
+	}
+	.help-body {
+		display: grid;
+		gap: 0.9rem;
+		justify-items: end;
+		padding: 1rem;
+		font-size: 0.9rem;
+		line-height: 1.6;
+	}
+	.help-body p {
+		justify-self: stretch;
+		margin: 0;
+		white-space: pre-line;
+		overflow-wrap: anywhere;
+	}
+
 	.grow {
 		flex: 1;
 	}
@@ -1111,11 +1232,6 @@
 
 	.small {
 		font-size: 0.8rem;
-	}
-
-	.hint {
-		color: var(--fg-dim);
-		margin: 0 0 0.3rem;
 	}
 
 	.path {
@@ -1300,5 +1416,104 @@
 	}
 	table.hotkeys .ops button:hover {
 		border-color: var(--border-strong);
+	}
+
+	/* スマホ幅: タブは折り返し、項目名と入力欄は縦に並べて横へのはみ出しを
+	   防ぐ。font-size が 16px 未満だと iOS Safari がフォーカス時にズームする。 */
+	@media (max-width: 700px) {
+		main {
+			grid-template-columns: minmax(0, 1fr);
+		}
+		nav {
+			flex-wrap: wrap;
+		}
+		nav button,
+		footer button {
+			white-space: nowrap;
+		}
+		label {
+			grid-template-columns: minmax(0, 1fr);
+			gap: 0.25rem;
+		}
+		input,
+		select {
+			font-size: 16px;
+			min-width: 0;
+		}
+		input[type='checkbox'] {
+			width: 22px;
+			height: 22px;
+			flex: none;
+		}
+
+		/* 表 (YP / お気に入り) は 1 件 = 1 カードの 2 列組みにする。見出し行の
+		   代わりに各セルの data-label を項目名として出す。 */
+		table.favorites,
+		table.favorites tbody {
+			display: block;
+		}
+		table.favorites thead {
+			display: none;
+		}
+		table.favorites tr {
+			display: grid;
+			grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+			gap: 0.6rem;
+			padding: 0.7rem;
+			margin-bottom: 0.7rem;
+			border: 1px solid var(--border-strong);
+			border-radius: 6px;
+		}
+		table.favorites td {
+			display: block;
+			padding: 0;
+			border: none;
+		}
+		table.favorites td.pattern-cell {
+			min-width: 0;
+		}
+		table.favorites td.wide,
+		table.favorites td.ops {
+			grid-column: 1 / -1;
+		}
+		table.favorites td[data-label]::before {
+			content: attr(data-label);
+			display: block;
+			margin-bottom: 0.2rem;
+			font-size: 0.75rem;
+			opacity: 0.75;
+		}
+		table.favorites input[type='text'],
+		table.favorites select {
+			box-sizing: border-box;
+			width: 100%;
+			min-width: 0;
+			padding: 0.4rem 0.5rem;
+			font-size: 16px;
+		}
+		table.favorites td.match-fields .match-grid {
+			gap: 0.5rem 0.6rem;
+		}
+		table.favorites td.match-fields label {
+			gap: 0.4rem;
+			font-size: 0.85rem;
+		}
+		table.favorites td.match-fields input[type='checkbox'] {
+			width: 22px;
+		}
+		table.favorites .ops {
+			display: flex;
+			gap: 0.5rem;
+		}
+		table.favorites .ops button {
+			min-width: 44px;
+			min-height: 40px;
+			margin: 0;
+			font-size: 1rem;
+		}
+		/* 削除は並べ替えの押し間違いを避けて右端に離す。 */
+		table.favorites .ops button:last-child {
+			margin-left: auto;
+		}
 	}
 </style>

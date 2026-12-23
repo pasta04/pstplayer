@@ -876,6 +876,15 @@
 		closeMenu();
 	}
 
+	// フッターのコンタクト URL。ブラウザでは <a target="_blank"> の既定動作に
+	// 任せる (長押しメニューでのコピー等も効く)。Tauri の WebView では
+	// target="_blank" が機能しないので、横取りして OS の既定ブラウザへ渡す。
+	function onContactClick(ev: MouseEvent) {
+		if (!isTauri()) return;
+		ev.preventDefault();
+		openInBrowser(selectedContact);
+	}
+
 	let pstServerUrl = $state('');
 
 	// 設定を開く。Tauri は専用ウィンドウ、ブラウザは /settings を別タブで。
@@ -1065,7 +1074,7 @@
 			新着 ({counts.fresh})
 		</button>
 		<button
-			class="hide-mobile"
+			class:hide-mobile={counts.recording === 0 && activeTab !== 'recording'}
 			class:active={activeTab === 'recording'}
 			onclick={() => (activeTab = 'recording')}
 		>
@@ -1242,6 +1251,24 @@
 							{e.desc}
 							{#if e.comment}「{e.comment}」{/if}
 						</td>
+						<!-- スマホ専用 (デスクトップ幅では display:none で列にならない)。
+						     iOS Safari は長押しで contextmenu を出さず、右クリック
+						     メニューの録画に辿り着けないため、選択行に直接出す。 -->
+						<td class="col-rec">
+							{#if selectedKey === rowKey(e) && isPlayable(e)}
+								<button
+									class="rec-btn"
+									class:on={recordingIds.has(e.id)}
+									aria-label={recordingIds.has(e.id) ? '録画停止' : '録画開始'}
+									onclick={(ev) => {
+										ev.stopPropagation();
+										void (recordingIds.has(e.id) ? stopRecordingRow(e) : startRecordingRow(e));
+									}}
+									ondblclick={(ev) => ev.stopPropagation()}
+									>{recordingIds.has(e.id) ? '⏹' : '⏺'}</button
+								>
+							{/if}
+						</td>
 						<td class="col-num col-listeners">{e.listeners} / {e.relays}</td>
 						<td class="col-num col-bitrate">{e.bitrate}</td>
 						<td class="col-uptime">{e.uptime}</td>
@@ -1281,7 +1308,19 @@
 		<span>PeerCast: {currentPeerHost}:{currentPeerPort}</span>
 		{#if selectedContact}
 			<span class="sep">·</span>
-			<span class="contact" title={selectedContact}>{selectedContact}</span>
+			{#if /^https?:\/\//i.test(selectedContact)}
+				<a
+					class="contact"
+					href={selectedContact}
+					target="_blank"
+					rel="noopener noreferrer"
+					title={selectedContact}
+					onclick={onContactClick}>{selectedContact}</a
+				>
+			{:else}
+				<!-- YP 由来の値なので、http(s) 以外 (javascript: 等) はリンクにしない。 -->
+				<span class="contact" title={selectedContact}>{selectedContact}</span>
+			{/if}
 		{/if}
 		<span class="filler"></span>
 		{#if ypNotice}
@@ -1601,6 +1640,9 @@
 	   右端に 視聴数 / 配信時間 / kbps の3段)。ソートはチャンネル名のみ。
 	   input の font-size は 16px 未満だと iOS Safari がフォーカス時に
 	   自動ズームするため 16px 以上にする。 */
+	td.col-rec {
+		display: none;
+	}
 	@media (max-width: 700px) {
 		.hide-mobile {
 			display: none;
@@ -1689,6 +1731,31 @@
 			-webkit-line-clamp: 2;
 			line-clamp: 2;
 			-webkit-box-orient: vertical;
+		}
+		/* 録画ボタンは選択行にだけ出し、その分だけ列を足す。 */
+		tbody tr.selected {
+			grid-template-columns: 48px minmax(0, 1fr) auto max-content;
+			grid-template-areas:
+				'play name rec stat1'
+				'play desc rec stat2'
+				'play desc rec stat3';
+		}
+		tr.selected td.col-rec {
+			display: block;
+			grid-area: rec;
+		}
+		.rec-btn {
+			min-width: 44px;
+			min-height: 44px;
+			font-size: 18px;
+			color: var(--err);
+			border: 1px solid #56617a;
+			border-radius: 3px;
+			background: transparent;
+		}
+		.rec-btn.on {
+			background: var(--err);
+			color: #fff;
 		}
 		td.col-listeners {
 			grid-area: stat1;
@@ -1801,6 +1868,10 @@
 		white-space: nowrap;
 		min-width: 0;
 	}
+	.statusbar a.contact {
+		color: var(--accent);
+		text-decoration: underline;
+	}
 	.statusbar .sep {
 		color: var(--fg-muted);
 	}
@@ -1849,6 +1920,18 @@
 		}
 		to {
 			transform: rotate(360deg);
+		}
+	}
+
+	/* スマホでは 11px の文字だけだと狙いにくいので、リンクのタップ領域を
+	   上下に広げる (縦 44px 相当)。 */
+	@media (max-width: 700px) {
+		.statusbar {
+			align-items: center;
+		}
+		.statusbar a.contact {
+			margin: -0.3rem 0;
+			padding: 15px 0;
 		}
 	}
 

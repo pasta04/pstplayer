@@ -13,6 +13,9 @@
 		fetchThread,
 		getConfig,
 		postToThread,
+		serverRecordList,
+		serverRecordStart,
+		serverRecordStop,
 		type ChannelInfo,
 		type FetchState,
 		type Post,
@@ -74,6 +77,47 @@
 	let isNarrow = $state(false);
 	const postsView = $derived(isNarrow ? [...posts].reverse() : posts);
 
+	// 録画。pst-server 側で進むので、このページを閉じても続く。
+	let recording = $state(false);
+	let recordBusy = $state(false);
+	let recordError = $state<string | null>(null);
+	let recordTimer: ReturnType<typeof setInterval> | null = null;
+
+	/// サーバの録画一覧に合わせる。ボタン操作中に始まった問い合わせの古い
+	/// 結果で表示を巻き戻さないよう、操作と重なったものは捨てる。
+	async function refreshRecording(id: string) {
+		if (recordBusy) return;
+		try {
+			const list = await serverRecordList('');
+			if (recordBusy) return;
+			const now = list.some((r) => r.channel_id === id.toLowerCase());
+			if (recording && !now) recordError = '録画が終了しました';
+			recording = now;
+		} catch {
+			/* 一時的な通信失敗。次の周期で取り直す */
+		}
+	}
+
+	async function toggleRecording() {
+		const id = channelId;
+		if (!id || recordBusy) return;
+		recordBusy = true;
+		recordError = null;
+		try {
+			if (recording) {
+				await serverRecordStop('', id);
+				recording = false;
+			} else {
+				await serverRecordStart('', id, channelInfo?.name || id, tip ?? undefined);
+				recording = true;
+			}
+		} catch (e) {
+			recordError = '録画: ' + (e instanceof Error ? e.message : String(e));
+		} finally {
+			recordBusy = false;
+		}
+	}
+
 	onMount(() => {
 		const mq = window.matchMedia('(max-width: 700px)');
 		isNarrow = mq.matches;
@@ -101,6 +145,8 @@
 			.catch(() => undefined);
 		void cfgLoaded.then(() => startVideo(id));
 		void startBbs(id);
+		void refreshRecording(id);
+		recordTimer = setInterval(() => void refreshRecording(id), 5000);
 		// 途切れ (バッファ枯渇) で waiting になったら溜め直す。
 		video?.addEventListener('waiting', () => {
 			if (video && video.currentTime > 0) holdUntilBuffered(video);
@@ -111,6 +157,7 @@
 		flvPlayer?.destroy();
 		hls?.destroy();
 		if (pollTimer) clearInterval(pollTimer);
+		if (recordTimer) clearInterval(recordTimer);
 		if (stallTimer) clearInterval(stallTimer);
 		clearBufferHold();
 	});
@@ -595,7 +642,22 @@
 		<header class="bbs-head">
 			<span class="ch-name">{posts[0]?.threadTitle || channelInfo?.name || channelId || ''}</span>
 			<span class="ch-count">({posts.length})</span>
+			{#if channelId}
+				<button
+					type="button"
+					class="record"
+					class:on={recording}
+					disabled={recordBusy}
+					onclick={toggleRecording}
+					title="pst-server に録画させる (このページを閉じても続く)"
+					>{recording ? '⏹ 録画停止' : '⏺ 録画'}</button
+				>
+			{/if}
 		</header>
+
+		{#if recordError}
+			<div class="bbs-error">⚠ {recordError}</div>
+		{/if}
 
 		{#if bbsError}
 			<div class="bbs-error">⚠ {bbsError}</div>
@@ -711,6 +773,25 @@
 	.ch-count {
 		color: #888;
 	}
+	.record {
+		margin-left: auto;
+		flex: none;
+		font: inherit;
+		padding: 0.15rem 0.6rem;
+		border: 1px solid #b0b0b0;
+		border-radius: 3px;
+		background: #fff;
+		color: #c0392b;
+		cursor: pointer;
+	}
+	.record.on {
+		background: #c0392b;
+		border-color: #c0392b;
+		color: #fff;
+	}
+	.record:disabled {
+		opacity: 0.5;
+	}
 	.bbs-error {
 		padding: 0.4rem 0.6rem;
 		background: #fff0f0;
@@ -825,6 +906,10 @@
 		}
 		.bbs-head {
 			order: -3;
+			align-items: center;
+		}
+		.record {
+			min-height: 36px;
 		}
 		.bbs-error {
 			order: -1;
