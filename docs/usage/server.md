@@ -334,10 +334,13 @@ color = "#ff8a3d22"
 配信が現れた瞬間に自動で録画開始」になります。
 
 - `pst-server` 起動と同時にバックグラウンドで polling task が
-  走り、`auto_poll_interval_sec` (既定 60 秒) 間隔で `getChannels`
-  を取得します
+  走り、`auto_poll_interval_sec` (既定 60 秒) 間隔で登録 YP と
+  PeerCast の `getChannels` を取得します
+- YP に載っていれば、誰も視聴・リレーしていない配信でも録画します
 - 一致した配信が既に録画中なら何もしません (毎周期 409 を吐かない)
-- 一致した配信が `getChannels` から消えると `auto_stop_grace_sec`
+- 手で録画を止めた配信は、その配信が終わるまで (一覧から消えて 5 分
+  経つまで) 自動では再開しません
+- 録画中の配信がどちらの一覧からも消えると `auto_stop_grace_sec`
   (既定 30 秒) 後に停止します。短時間の瞬断ではファイルが分割
   されません
 - `[recording] enabled = false` または `auto_record = true` の

@@ -12,9 +12,10 @@
 //! * stop は `JoinHandle::abort()` で即時切る。FLV/MKV は途中で切れても
 //!   多くのプレイヤーで再生可能。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use pst_core::snapshot::make_filename;
@@ -28,12 +29,19 @@ use crate::state::AppState;
 
 const DEFAULT_MAX_CONCURRENT: u32 = 8;
 
+/// 手で止めた配信が一覧から消えて、この時間が過ぎたら「終わった」とみなし、
+/// 次の配信からまた自動録画する。YP の一時的な取得失敗で再開しないための幅。
+const HOLD_AFTER_GONE: Duration = Duration::from_secs(300);
+
 /// AppState に Arc で持たせる録画タスク群の状態。
 #[derive(Default)]
 pub struct RecordingState {
     /// channel_id をキーにした録画タスクの集合。タスク自身が終了時に
     /// 自分のエントリを片付けられるよう Arc で持つ。
     inner: Arc<Mutex<HashMap<String, RecordingTask>>>,
+    /// ユーザーが手で止めた channel_id → 最後に一覧で見えた時刻。ここに
+    /// ある間は自動録画しない (止めても次の周期でまた始まるのを防ぐ)。
+    held: Mutex<HashMap<String, Instant>>,
 }
 
 pub struct RecordingTask {
@@ -84,6 +92,51 @@ impl RecordingState {
             .lock()
             .await
             .contains_key(&channel_id.to_ascii_lowercase())
+    }
+
+    /// ユーザー操作による停止。`id` 省略時は全停止。止めた数を返す。
+    /// 配信が続いている間、自動録画が再開しないように記録する。
+    pub async fn stop_by_user(&self, id: Option<&str>) -> usize {
+        let ids: Vec<String> = match id {
+            Some(id) => vec![id.to_ascii_lowercase()],
+            None => self.inner.lock().await.keys().cloned().collect(),
+        };
+        let mut stopped = 0;
+        for id in ids {
+            // 止める前に記録する。逆順だと、その隙に自動録画が再開しうる。
+            self.held.lock().await.insert(id.clone(), Instant::now());
+            if self.stop(&id).await {
+                stopped += 1;
+            }
+        }
+        stopped
+    }
+
+    /// 手で止めた配信か。
+    pub async fn is_held(&self, channel_id: &str) -> bool {
+        self.held
+            .lock()
+            .await
+            .contains_key(&channel_id.to_ascii_lowercase())
+    }
+
+    /// 手動で録画を始めたら、手で止めた記録を消す。
+    pub async fn release_hold(&self, channel_id: &str) {
+        self.held
+            .lock()
+            .await
+            .remove(&channel_id.to_ascii_lowercase());
+    }
+
+    /// 今見えている配信の一覧で、手で止めた記録を更新する。
+    pub async fn refresh_holds(&self, seen: &HashSet<String>) {
+        let now = Instant::now();
+        self.held.lock().await.retain(|id, last_seen| {
+            if seen.contains(id) {
+                *last_seen = now;
+            }
+            now.duration_since(*last_seen) < HOLD_AFTER_GONE
+        });
     }
 
     /// 録画開始。同 channel_id が既に進行中なら 409。最大本数 (config
@@ -258,18 +311,6 @@ impl RecordingState {
         } else {
             false
         }
-    }
-
-    /// 全録画を停止。
-    pub async fn stop_all(&self) -> usize {
-        let mut guard = self.inner.lock().await;
-        let n = guard.len();
-        for (_, task) in guard.drain() {
-            task.stop_flag
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            tokio::spawn(abort_after_grace(task));
-        }
-        n
     }
 }
 

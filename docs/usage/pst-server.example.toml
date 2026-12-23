@@ -48,7 +48,7 @@ buffer_sec = 0
 #
 # auto_poll_interval_sec / auto_stop_grace_sec は自動配信録画
 # (favorites.rules の auto_record = true) で使う。それぞれ 0 で
-# 既定 (60 秒 / 30 秒)。短くしすぎると getChannels への負荷が増える。
+# 既定 (60 秒 / 30 秒)。短くしすぎると YP と PeerCast への負荷が増える。
 [recording]
 enabled = false
 dir = ""             # 例: "/mnt/usb/recordings"

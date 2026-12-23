@@ -55,16 +55,30 @@ async fn fake_peercast(chunk: &'static str) -> u16 {
     port
 }
 
-async fn server(peercast_port: u16, dir: &Path) -> EmbeddedServer {
+fn config(peercast_port: u16, dir: &Path) -> Config {
     let mut cfg = Config::default();
     cfg.server.bind = "127.0.0.1:0".parse().unwrap();
     cfg.peercast.host = "127.0.0.1".into();
     cfg.peercast.port = peercast_port;
     cfg.recording.enabled = true;
     cfg.recording.dir = dir.to_string_lossy().into_owned();
-    spawn_embedded(cfg, None, PathBuf::from("unused.toml"))
-        .await
-        .unwrap()
+    cfg
+}
+
+async fn server(peercast_port: u16, dir: &Path) -> EmbeddedServer {
+    spawn_embedded(
+        config(peercast_port, dir),
+        None,
+        PathBuf::from("unused.toml"),
+    )
+    .await
+    .unwrap()
+}
+
+async fn list(s: &EmbeddedServer) -> Vec<Value> {
+    let url = format!("{}api/record/list", s.base_url());
+    let v: Value = reqwest::get(url).await.unwrap().json().await.unwrap();
+    v["recordings"].as_array().unwrap().clone()
 }
 
 async fn post(s: &EmbeddedServer, path: &str, body: Value) -> (u16, Value) {
@@ -126,13 +140,7 @@ async fn unusable_dir_is_reported_at_start() {
     let s = server(1, &file).await;
     let (status, body) = post(&s, "api/record/start", json!({"id": ID, "name": "x"})).await;
     assert_eq!(status, 500, "{body}");
-    let list: Value = reqwest::get(format!("{}api/record/list", s.base_url()))
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(list["recordings"], json!([]));
+    assert!(list(&s).await.is_empty());
     s.shutdown();
 }
 
@@ -151,4 +159,50 @@ async fn leaves_no_empty_file_when_nothing_was_received() {
         wait_until(name, || std::fs::read_dir(&tmp.0).unwrap().count() == 0).await;
         s.shutdown();
     }
+}
+
+/// YP に載っているだけ (PeerCast は未リレー) の配信が自動録画され、手で
+/// 止めたら再開しないこと。ルールに合わない配信・通知行は対象外。
+#[tokio::test]
+async fn auto_records_channels_listed_only_on_yp() {
+    let tmp = TempDir::new("auto");
+    let line = |name: &str, id: &str| {
+        format!("{name}<>{id}<>192.0.2.1:7144<><>game<>d<>1<>1<>500<>FLV<><><><><>n<>0:10<>click<><>0\n")
+    };
+    let index = line("録りたい配信", ID)
+        + &line("録りたい配信のお知らせ", &"0".repeat(32))
+        + &line("別の配信", &"1".repeat(32));
+    let yp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let yp_url = format!("http://{}/index.txt", yp.local_addr().unwrap());
+    let app = Router::new().route("/index.txt", get(move || async move { index }));
+    tokio::spawn(async move { axum::serve(yp, app).await.unwrap() });
+
+    // 偽 PeerCast は JSON-RPC を持たない = getChannels は毎回失敗する。
+    let mut cfg = config(fake_peercast("FLVDATA").await, &tmp.0);
+    cfg.recording.auto_poll_interval_sec = 1;
+    cfg.yp.sources = serde_json::from_value(json!([{"name": "SP", "url": yp_url}])).unwrap();
+    cfg.favorites = serde_json::from_value(json!({"rules": [
+        {"name": "r", "pattern": "録りたい", "match_name": true, "auto_record": true}
+    ]}))
+    .unwrap();
+    let s = spawn_embedded(cfg, None, PathBuf::from("unused.toml"))
+        .await
+        .unwrap();
+
+    let files = || std::fs::read_dir(&tmp.0).unwrap().count();
+    wait_until("auto start", || files() > 0).await;
+    let list = list(&s).await;
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0]["channel_id"], ID.to_ascii_lowercase());
+
+    let (_, body) = post(&s, "api/record/stop", json!({"id": ID})).await;
+    assert_eq!(body["stopped"], 1);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(self::list(&s).await.is_empty(), "手で止めたら再開しない");
+    assert_eq!(files(), 1);
+
+    // 手動での録画開始はできる。
+    let (status, _) = post(&s, "api/record/start", json!({"id": ID, "name": "x"})).await;
+    assert_eq!(status, 200);
+    s.shutdown();
 }
