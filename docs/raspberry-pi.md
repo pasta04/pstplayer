@@ -33,6 +33,9 @@ enabled = true
 dir = "/mnt/hdd/recordings"   # 録画先 (十分な空き容量のあるパス)
 ```
 
+`[recording]` はブラウザの 設定 → 録画 からも変更できる。`dir` は systemd
+ユニットの `User=` (下記の例では `pi`) が書き込める場所にすること。
+
 注意: HLS (`/hls`, iPhone Safari 向けフォールバック) は PeerCastStation
 固有機能。上流に peercast-yt を使う場合、通常ブラウザの FLV 直結視聴
 (`/pls` + `/stream`) は動くが HLS は使えない。

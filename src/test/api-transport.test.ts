@@ -8,6 +8,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 import {
 	fetchYpSources,
 	fetchChannelInfo,
+	listActiveViewers,
 	listThreads,
 	fetchThread,
 	postToThread,
@@ -167,4 +168,20 @@ test('peercastPing はブラウザでは no-op (fetch しない)', async () => {
 	stubFetch(() => ok({}));
 	await expect(peercastPing()).resolves.toBeUndefined();
 	expect(calls).toHaveLength(0);
+});
+
+test('listActiveViewers はブラウザでは例外にせず空を返す (録画一覧の更新を止めない)', async () => {
+	stubFetch(() => ok(null));
+	expect(await listActiveViewers()).toEqual([]);
+	expect(calls).toHaveLength(0);
+});
+
+test('getConfig は pst-server の [recording] を引き継ぐ', async () => {
+	stubFetch(() => ok({ recording: { enabled: true, dir: '/mnt/hdd/rec' } }));
+	expect((await getConfig()).recording).toEqual({
+		enabled: true,
+		dir: '/mnt/hdd/rec',
+		ext: '',
+		max_concurrent: 0,
+	});
 });

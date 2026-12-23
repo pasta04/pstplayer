@@ -78,10 +78,13 @@ async fn run(state: AppState) {
                     if ch.channel_id.is_empty() {
                         continue;
                     }
-                    seen.insert(ch.channel_id.clone());
+                    // 録画側のキー (小文字) に揃える。揃えないと、録画中の
+                    // 配信を「消えた」と誤認して止めてしまう。
+                    let id = ch.channel_id.to_ascii_lowercase();
+                    seen.insert(id.clone());
 
                     // grace 中だったチャンネルが復活したら停止予定を取消。
-                    pending_stops.remove(&ch.channel_id);
+                    pending_stops.remove(&id);
 
                     // auto_record ルールにマッチするか。
                     let Some(rule) = first_match(&rules, &ch.info) else {

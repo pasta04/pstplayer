@@ -31,9 +31,9 @@
 	// プレイヤー / ショートカット、ウィンドウ操作、イベント連携) を隠し、
 	// 保存は pst-server の PUT /api/config に向ける。
 	const browserMode = !isTauri();
-	let tab = $state<'general' | 'peercast' | 'yp' | 'bbs' | 'player' | 'favorites' | 'hotkeys'>(
-		'general',
-	);
+	let tab = $state<
+		'general' | 'peercast' | 'yp' | 'bbs' | 'player' | 'recording' | 'favorites' | 'hotkeys'
+	>('general');
 	let saving = $state(false);
 
 	// ── ホットキー編集状態 ──────────────────────────────────────
@@ -217,15 +217,27 @@
 		return Math.min(n, MAX_BUFFER_SEC);
 	}
 
+	/// 同時録画の上限 (0 = 既定)。空欄や小数はサーバの u32 に入らない。
+	function clampMaxConcurrent(v: unknown): number {
+		const n = Math.round(Number(v));
+		if (!Number.isFinite(n) || n < 0) return 0;
+		return Math.min(n, 64);
+	}
+
 	async function save() {
 		if (!cfg) return;
+		if (browserMode && cfg.recording?.enabled && !cfg.recording.dir.trim()) {
+			tab = 'recording';
+			message = '録画を有効にするには保存先を指定してください。';
+			return;
+		}
 		saving = true;
 		message = null;
 		try {
 			if (browserMode) {
 				// pst-server の生 config を取得し、この画面で編集できる
-				// セクションだけ差し替えて PUT する (server/log/recording 等
-				// の未編集セクションを消さないため)。
+				// セクションだけ差し替えて PUT する (server/log 等の未編集
+				// セクションや項目を消さないため)。
 				const raw = await getServerConfigRaw();
 				const rawPeercast = (raw.peercast as Record<string, unknown> | null) ?? {};
 				raw.peercast = {
@@ -246,6 +258,15 @@
 					...((raw.player as Record<string, unknown> | null) ?? {}),
 					buffer_sec: clampBufferSec(cfg.player.buffer_sec),
 				};
+				if (cfg.recording) {
+					raw.recording = {
+						...((raw.recording as Record<string, unknown> | null) ?? {}),
+						enabled: cfg.recording.enabled,
+						dir: cfg.recording.dir.trim(),
+						ext: cfg.recording.ext.trim(),
+						max_concurrent: clampMaxConcurrent(cfg.recording.max_concurrent),
+					};
+				}
 				await putServerConfigRaw(raw);
 				message = '保存しました (pst-server の設定ファイルに反映)。';
 				return;
@@ -435,6 +456,9 @@
 			<button class:active={tab === 'yp'} onclick={() => (tab = 'yp')}>YP</button>
 			<button class:active={tab === 'bbs'} onclick={() => (tab = 'bbs')}>BBS</button>
 			<button class:active={tab === 'player'} onclick={() => (tab = 'player')}>プレイヤー</button>
+			{#if cfg.recording}
+				<button class:active={tab === 'recording'} onclick={() => (tab = 'recording')}>録画</button>
+			{/if}
 			<button class:active={tab === 'favorites'} onclick={() => (tab = 'favorites')}>
 				お気に入り
 			</button>
@@ -541,7 +565,6 @@
 							<th title="「すべて」タブに混ぜる">すべて</th>
 							<th title="背景色 (CSS 色)">背景</th>
 							<th title="文字色 (CSS 色)">文字</th>
-							<th title="背景色 + 文字色を重ねた見え方">見本</th>
 							<th></th>
 						</tr>
 					</thead>
@@ -554,9 +577,11 @@
 									src.text_color ? `color:${src.text_color};` : '',
 								].join('')}
 							>
-								<td><input type="text" bind:value={src.name} placeholder="SP" /></td>
-								<td><input type="text" bind:value={src.namespace} /></td>
-								<td>
+								<td data-label="名前"
+									><input type="text" bind:value={src.name} placeholder="SP" /></td
+								>
+								<td data-label="名前空間"><input type="text" bind:value={src.namespace} /></td>
+								<td data-label="URL (index.txt)" class="wide">
 									<input
 										type="text"
 										class="url"
@@ -564,9 +589,13 @@
 										placeholder="http://yp.example/index.txt"
 									/>
 								</td>
-								<td><input type="checkbox" bind:checked={src.show_tab} /></td>
-								<td><input type="checkbox" bind:checked={src.show_in_all} /></td>
-								<td>
+								<td data-label="タブに表示"
+									><input type="checkbox" bind:checked={src.show_tab} /></td
+								>
+								<td data-label="「すべて」に混ぜる"
+									><input type="checkbox" bind:checked={src.show_in_all} /></td
+								>
+								<td data-label="背景色">
 									<input
 										type="text"
 										class="color"
@@ -574,7 +603,7 @@
 										placeholder="#ffffff"
 									/>
 								</td>
-								<td>
+								<td data-label="文字色">
 									<input
 										type="text"
 										class="color"
@@ -592,7 +621,7 @@
 					</tbody>
 				</table>
 				<p>
-					<button type="button" onclick={addYpSource}>＋ YP 追加</button>
+					<button type="button" class="add" onclick={addYpSource}>＋ YP 追加</button>
 				</p>
 				<p class="hint small muted">
 					旧 <code>peercast.yp_url</code> 単体設定もそのまま残っていますが、こちらに 1 件でも登録するとそちらは無視されます
@@ -661,6 +690,32 @@
 						(将来同期検討)。
 					</p>
 				</fieldset>
+			{:else if tab === 'recording' && cfg.recording}
+				<label class="check">
+					<input type="checkbox" bind:checked={cfg.recording.enabled} />
+					録画を有効にする
+				</label>
+				<label>
+					保存先 (pst-server が動いているマシンのフォルダ)
+					<input type="text" bind:value={cfg.recording.dir} placeholder="/mnt/hdd/recordings" />
+				</label>
+				<p class="hint small muted">
+					絶対パスで指定します (<code>~/recordings</code> も可)。無ければ作成します。pst-server を動かしているユーザーが書き込める場所にしてください。Raspberry
+					Pi では SD カードではなく USB メモリ / SSD / HDD を推奨します。
+				</p>
+				<label>
+					ファイル拡張子
+					<input type="text" bind:value={cfg.recording.ext} placeholder="(空 = flv)" />
+				</label>
+				<label>
+					同時録画の上限 (0 = 既定の 8 本)
+					<input type="number" min="0" max="64" bind:value={cfg.recording.max_concurrent} />
+				</label>
+				<p class="hint small muted">
+					保存すると次の録画から反映されます。録画は視聴ページの「⏺ 録画」、またはチャンネル一覧
+					(スマホは行をタップして ⏺、PC は右クリック)
+					から始めます。ブラウザを閉じても録画は続きます。
+				</p>
 			{:else if tab === 'bbs'}
 				<label>
 					デフォルト名前
@@ -828,8 +883,10 @@
 								class:row-ignore={rule.action === 'ignore'}
 								class:row-block={rule.action === 'block'}
 							>
-								<td><input type="text" bind:value={rule.name} placeholder="メイン" /></td>
-								<td class="pattern-cell">
+								<td data-label="名前" class="wide"
+									><input type="text" bind:value={rule.name} placeholder="メイン" /></td
+								>
+								<td data-label="検索パターン" class="pattern-cell wide">
 									<input
 										type="text"
 										bind:value={rule.pattern}
@@ -847,7 +904,7 @@
 										>
 									{/if}
 								</td>
-								<td class="match-fields">
+								<td data-label="対象" class="match-fields wide">
 									<div class="match-grid">
 										<label
 											><input type="checkbox" bind:checked={rule.match_name} />チャンネル名</label
@@ -859,9 +916,13 @@
 										>
 									</div>
 								</td>
-								<td><input type="checkbox" bind:checked={rule.pin_top} /></td>
-								<td><input type="checkbox" bind:checked={rule.auto_record} /></td>
-								<td>
+								<td data-label="⬆ 上位固定"
+									><input type="checkbox" bind:checked={rule.pin_top} /></td
+								>
+								<td data-label="⏺ 自動録画"
+									><input type="checkbox" bind:checked={rule.auto_record} /></td
+								>
+								<td data-label="動作" class="wide">
 									<select
 										bind:value={rule.action}
 										title={'表示 = 通常 + 色付け\n' +
@@ -873,7 +934,7 @@
 										<option value="block">ブロック</option>
 									</select>
 								</td>
-								<td>
+								<td data-label="背景色">
 									<input
 										type="text"
 										class="color"
@@ -881,7 +942,7 @@
 										placeholder="#ff8a3d22"
 									/>
 								</td>
-								<td>
+								<td data-label="文字色">
 									<input
 										type="text"
 										class="color"
@@ -889,7 +950,7 @@
 										placeholder="#000000"
 									/>
 								</td>
-								<td>
+								<td data-label="見本">
 									<!-- 背景色 + 文字色を重ねた見た目のシミュレーション
 									     (PeCaRecorder の「サンプル」相当)。行全体には塗らない。 -->
 									<span
@@ -910,7 +971,7 @@
 					</tbody>
 				</table>
 				<p>
-					<button type="button" onclick={addRule}>＋ ルール追加</button>
+					<button type="button" class="add" onclick={addRule}>＋ ルール追加</button>
 				</p>
 			{:else if tab === 'hotkeys'}
 				<p class="hint small muted">
@@ -1095,6 +1156,17 @@
 	footer button:disabled {
 		opacity: 0.6;
 		cursor: default;
+	}
+
+	/* 無指定だと iOS Safari では白い既定ボタンになり、ダークで浮く。 */
+	.add {
+		background: var(--bg-elev);
+		color: inherit;
+		border: 1px solid var(--border-strong);
+		border-radius: 3px;
+		padding: 0.4rem 1rem;
+		cursor: pointer;
+		font-family: inherit;
 	}
 
 	.grow {
@@ -1300,5 +1372,104 @@
 	}
 	table.hotkeys .ops button:hover {
 		border-color: var(--border-strong);
+	}
+
+	/* スマホ幅: タブは折り返し、項目名と入力欄は縦に並べて横へのはみ出しを
+	   防ぐ。font-size が 16px 未満だと iOS Safari がフォーカス時にズームする。 */
+	@media (max-width: 700px) {
+		main {
+			grid-template-columns: minmax(0, 1fr);
+		}
+		nav {
+			flex-wrap: wrap;
+		}
+		nav button,
+		footer button {
+			white-space: nowrap;
+		}
+		label {
+			grid-template-columns: minmax(0, 1fr);
+			gap: 0.25rem;
+		}
+		input,
+		select {
+			font-size: 16px;
+			min-width: 0;
+		}
+		input[type='checkbox'] {
+			width: 22px;
+			height: 22px;
+			flex: none;
+		}
+
+		/* 表 (YP / お気に入り) は 1 件 = 1 カードの 2 列組みにする。見出し行の
+		   代わりに各セルの data-label を項目名として出す。 */
+		table.favorites,
+		table.favorites tbody {
+			display: block;
+		}
+		table.favorites thead {
+			display: none;
+		}
+		table.favorites tr {
+			display: grid;
+			grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+			gap: 0.6rem;
+			padding: 0.7rem;
+			margin-bottom: 0.7rem;
+			border: 1px solid var(--border-strong);
+			border-radius: 6px;
+		}
+		table.favorites td {
+			display: block;
+			padding: 0;
+			border: none;
+		}
+		table.favorites td.pattern-cell {
+			min-width: 0;
+		}
+		table.favorites td.wide,
+		table.favorites td.ops {
+			grid-column: 1 / -1;
+		}
+		table.favorites td[data-label]::before {
+			content: attr(data-label);
+			display: block;
+			margin-bottom: 0.2rem;
+			font-size: 0.75rem;
+			opacity: 0.75;
+		}
+		table.favorites input[type='text'],
+		table.favorites select {
+			box-sizing: border-box;
+			width: 100%;
+			min-width: 0;
+			padding: 0.4rem 0.5rem;
+			font-size: 16px;
+		}
+		table.favorites td.match-fields .match-grid {
+			gap: 0.5rem 0.6rem;
+		}
+		table.favorites td.match-fields label {
+			gap: 0.4rem;
+			font-size: 0.85rem;
+		}
+		table.favorites td.match-fields input[type='checkbox'] {
+			width: 22px;
+		}
+		table.favorites .ops {
+			display: flex;
+			gap: 0.5rem;
+		}
+		table.favorites .ops button {
+			min-width: 44px;
+			min-height: 40px;
+			margin: 0;
+			font-size: 1rem;
+		}
+		/* 削除は並べ替えの押し間違いを避けて右端に離す。 */
+		table.favorites .ops button:last-child {
+			margin-left: auto;
+		}
 	}
 </style>

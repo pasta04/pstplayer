@@ -13,7 +13,7 @@
 //!   多くのプレイヤーで再生可能。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::StreamExt;
@@ -80,7 +80,10 @@ impl RecordingState {
     /// 指定 channel_id の録画が進行中か。自動録画タスクが「既に録画中
     /// なら start を投げない」判定に使う。
     pub async fn is_recording(&self, channel_id: &str) -> bool {
-        self.inner.lock().await.contains_key(channel_id)
+        self.inner
+            .lock()
+            .await
+            .contains_key(&channel_id.to_ascii_lowercase())
     }
 
     /// 録画開始。同 channel_id が既に進行中なら 409。最大本数 (config
@@ -92,6 +95,9 @@ impl RecordingState {
         channel_name: String,
         tip: Option<String>,
     ) -> Result<RecordingEntry, ApiError> {
+        // YP 由来の ID は小文字、PeerCast の getChannels は実装により
+        // 大文字で返る。同じ配信を別物として扱わないよう小文字に揃える。
+        let channel_id = channel_id.to_ascii_lowercase();
         // クリティカルセクションを短く保つため、必要な設定だけ clone
         // してから RwLock を解放する。
         let (rec_cfg, peercast_host, peercast_port, auth_user, auth_pass) = {
@@ -108,7 +114,8 @@ impl RecordingState {
             return Err(ApiError {
                 status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 code: "recording_disabled",
-                message: "[recording] enabled = false なので録画機能は無効です".into(),
+                message: "録画機能が無効です。設定 → 録画 で有効にしてください ([recording] enabled = false)"
+                    .into(),
             });
         }
         let dir = rec_cfg.dir.trim();
@@ -116,7 +123,8 @@ impl RecordingState {
             return Err(ApiError {
                 status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 code: "recording_disabled",
-                message: "[recording] dir が空なので録画機能は無効です".into(),
+                message: "録画の保存先が未設定です。設定 → 録画 で指定してください ([recording] dir が空)"
+                    .into(),
             });
         }
         let max = if rec_cfg.max_concurrent == 0 {
@@ -124,7 +132,7 @@ impl RecordingState {
         } else {
             rec_cfg.max_concurrent
         };
-        let dir = PathBuf::from(dir);
+        let dir = expand_home(dir);
         tokio::fs::create_dir_all(&dir)
             .await
             .map_err(|e| ApiError {
@@ -170,6 +178,21 @@ impl RecordingState {
             });
         }
 
+        // 保存先に書けるかは開始時点で確かめる。以前は接続後にタスク内で
+        // 作っていたため、権限不足 (Linux で systemd の User= が書けない
+        // マウント先を指定した等) でも「開始成功」を返し、録画中表示が
+        // 黙って消えるだけだった。
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .await
+            .map_err(|e| ApiError {
+                status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                code: "recording_file_create_failed",
+                message: format!("録画ファイルを作れません ({}): {e}", path.display()),
+            })?;
+
         // 視聴 (viewer) と同じ経路でストリーム URL を得る: まず
         // `/pls/{id}?tip=` を取得し、プレイリストが指すストリーム URL に
         // 接続する。`/stream/{id}.{ext}?tip=` の直叩きは PeerCast 実装に
@@ -188,11 +211,11 @@ impl RecordingState {
         let cid_for_task = channel_id.clone();
         let flag_for_cleanup = stop_flag.clone();
         let handle = tokio::spawn(async move {
-            if let Err(e) =
-                run_recording(pls_url, path_for_task, auth_user, auth_pass, stop_flag_task).await
+            if let Err(e) = run_recording(pls_url, file, auth_user, auth_pass, stop_flag_task).await
             {
                 eprintln!("recording task failed: {e}");
             }
+            remove_if_empty(&path_for_task).await;
             // タスク終了時に自分のエントリを片付ける (stop() 経由なら既に
             // 無い)。接続失敗のまま放置すると「録画中」表示が残り続ける。
             let mut g = inner_for_task.lock().await;
@@ -225,19 +248,14 @@ impl RecordingState {
     /// 場合の保険 (graceful 抜けが効くケースではほぼ flush 後 abort)。
     pub async fn stop(&self, channel_id: &str) -> bool {
         let mut guard = self.inner.lock().await;
-        if let Some(task) = guard.remove(channel_id) {
+        if let Some(task) = guard.remove(&channel_id.to_ascii_lowercase()) {
             task.stop_flag
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             // graceful 完了を待ってから abort。is_finished() を見て、
             // 既に graceful 終了済みなら abort は no-op。disk I/O 遅延で
             // flush に時間がかかる場合に途中で abort して flush 中断する
             // 事故を防ぐため 1 秒に延長。
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                if !task.handle.is_finished() {
-                    task.handle.abort();
-                }
-            });
+            tokio::spawn(abort_after_grace(task));
             true
         } else {
             false
@@ -251,18 +269,47 @@ impl RecordingState {
         for (_, task) in guard.drain() {
             task.stop_flag
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                if !task.handle.is_finished() {
-                    task.handle.abort();
-                }
-            });
+            tokio::spawn(abort_after_grace(task));
         }
         n
     }
 }
 
-/// PeerCast の生 stream を 1 本受けて指定パスに書き出す。エラーは
+/// graceful 停止を 1 秒待ち、まだ動いていれば abort する。abort すると
+/// タスク側の後始末が走らないので、空ファイルの削除はここでも行う。
+async fn abort_after_grace(mut task: RecordingTask) {
+    let grace = std::time::Duration::from_secs(1);
+    if tokio::time::timeout(grace, &mut task.handle).await.is_err() {
+        task.handle.abort();
+        let _ = (&mut task.handle).await;
+        remove_if_empty(&task.path).await;
+    }
+}
+
+/// 1 バイトも書けなかった録画 (配信に繋がらなかった等) のファイルを消す。
+async fn remove_if_empty(path: &Path) {
+    if let Ok(meta) = tokio::fs::metadata(path).await {
+        if meta.is_file() && meta.len() == 0 {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
+}
+
+/// 先頭の `~/` をホームディレクトリに展開する。シェルを通らないので、
+/// 展開しないと `~` という名前のディレクトリが作られてしまう。
+fn expand_home(dir: &str) -> PathBuf {
+    let rest = if dir == "~" {
+        Some("")
+    } else {
+        dir.strip_prefix("~/")
+    };
+    match (rest, directories::BaseDirs::new()) {
+        (Some(rest), Some(base)) => base.home_dir().join(rest),
+        _ => PathBuf::from(dir),
+    }
+}
+
+/// PeerCast の生 stream を 1 本受けて開いた `file` に書き出す。エラーは
 /// 呼び出し側で `eprintln!` される (録画タスクは abort/終了するだけ)。
 ///
 /// `stop_flag` が外部から true にされたら、次のチャンク境界で抜けて
@@ -271,7 +318,7 @@ impl RecordingState {
 /// 欠損を最小化する。
 async fn run_recording(
     pls_url: String,
-    path: PathBuf,
+    mut file: tokio::fs::File,
     auth_user: Option<String>,
     auth_pass: Option<String>,
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
@@ -298,9 +345,6 @@ async fn run_recording(
     if !resp.status().is_success() {
         return Err(format!("upstream returned {}", resp.status()));
     }
-    let mut file = tokio::fs::File::create(&path)
-        .await
-        .map_err(|e| e.to_string())?;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         if stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
@@ -311,4 +355,25 @@ async fn run_recording(
     }
     file.flush().await.map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_home;
+    use std::path::PathBuf;
+
+    #[test]
+    fn expands_only_leading_home() {
+        let home = directories::BaseDirs::new()
+            .unwrap()
+            .home_dir()
+            .to_path_buf();
+        assert_eq!(expand_home("~/rec"), home.join("rec"));
+        assert_eq!(expand_home("~"), home);
+        assert_eq!(
+            expand_home("/mnt/hdd/~/rec"),
+            PathBuf::from("/mnt/hdd/~/rec")
+        );
+        assert_eq!(expand_home("~other/rec"), PathBuf::from("~other/rec"));
+    }
 }
