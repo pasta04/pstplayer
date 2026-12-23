@@ -546,18 +546,21 @@
 						<input type="password" bind:value={cfg.peercast.authPass} />
 					</label>
 				</fieldset>
-				<label>
-					接続タイムアウト (秒)
-					<input type="number" min="1" max="60" bind:value={cfg.peercast.timeoutSec} />
-				</label>
-				<label>
-					YP index.txt URL
-					<input
-						type="url"
-						bind:value={cfg.peercast.ypUrl}
-						placeholder="http://yp.example.invalid/index.txt"
-					/>
-				</label>
+				{#if !browserMode}
+					<!-- pst-server の設定には無い項目 (ブラウザでは保存先が無い)。 -->
+					<label>
+						接続タイムアウト (秒)
+						<input type="number" min="1" max="60" bind:value={cfg.peercast.timeoutSec} />
+					</label>
+					<label>
+						YP index.txt URL
+						<input
+							type="url"
+							bind:value={cfg.peercast.ypUrl}
+							placeholder="http://yp.example.invalid/index.txt"
+						/>
+					</label>
+				{/if}
 				{#if cfg.peercast.recentHosts && cfg.peercast.recentHosts.length > 0}
 					<fieldset>
 						<legend>最近使ったホスト</legend>
@@ -648,63 +651,66 @@
 					<button type="button" class="add" onclick={addYpSource}>＋ YP 追加</button>
 				</p>
 
-				<h3>ハブ画面</h3>
-				<fieldset>
-					<label>
-						YP の更新間隔 (秒、0 で無効)
-						<input
-							type="number"
-							min="0"
-							max="3600"
-							value={cfg.hub?.refresh_sec ?? 60}
-							oninput={(e) => setHubRefreshSec(Number(e.currentTarget.value))}
-						/>
-					</label>
-					<label>
-						「視聴中」の更新間隔 (秒、0 で無効)
-						<input
-							type="number"
-							min="0"
-							max="600"
-							value={cfg.hub?.watching_poll_sec ?? 5}
-							oninput={(e) => setHubWatchingPollSec(Number(e.currentTarget.value))}
-						/>
-					</label>
-					<label>
-						ダブルクリック
-						<select
-							value={cfg.hub?.double_click ?? 'watch'}
-							onchange={(e) => setHubDoubleClick(e.currentTarget.value)}
-						>
-							<option value="watch">視聴 (別ウィンドウで開く)</option>
-							<option value="open_bbs">BBS としてコンタクト URL を開く</option>
-							<option value="open_contact">コンタクト URL をブラウザで開く</option>
-							<option value="none">何もしない</option>
-						</select>
-					</label>
-					<label>
-						ミドルクリック
-						<select
-							value={cfg.hub?.middle_click ?? 'open_bbs'}
-							onchange={(e) => setHubMiddleClick(e.currentTarget.value)}
-						>
-							<option value="watch">視聴 (別ウィンドウで開く)</option>
-							<option value="open_bbs">BBS としてコンタクト URL を開く</option>
-							<option value="open_contact">コンタクト URL をブラウザで開く</option>
-							<option value="none">何もしない</option>
-						</select>
-					</label>
-					<label for="pst-server-url">
-						<span class="name">pst-server URL{@render help(HELP.pstServer)}</span>
-						<input
-							id="pst-server-url"
-							type="text"
-							placeholder="http://localhost:8080/"
-							value={cfg.hub?.pst_server_url ?? ''}
-							oninput={(e) => setPstServerUrl(e.currentTarget.value)}
-						/>
-					</label>
-				</fieldset>
+				{#if !browserMode}
+					<!-- pst-server の設定には無い項目 (ブラウザでは保存先が無い)。 -->
+					<h3>ハブ画面</h3>
+					<fieldset>
+						<label>
+							YP の更新間隔 (秒、0 で無効)
+							<input
+								type="number"
+								min="0"
+								max="3600"
+								value={cfg.hub?.refresh_sec ?? 60}
+								oninput={(e) => setHubRefreshSec(Number(e.currentTarget.value))}
+							/>
+						</label>
+						<label>
+							「視聴中」の更新間隔 (秒、0 で無効)
+							<input
+								type="number"
+								min="0"
+								max="600"
+								value={cfg.hub?.watching_poll_sec ?? 5}
+								oninput={(e) => setHubWatchingPollSec(Number(e.currentTarget.value))}
+							/>
+						</label>
+						<label>
+							ダブルクリック
+							<select
+								value={cfg.hub?.double_click ?? 'watch'}
+								onchange={(e) => setHubDoubleClick(e.currentTarget.value)}
+							>
+								<option value="watch">視聴 (別ウィンドウで開く)</option>
+								<option value="open_bbs">BBS としてコンタクト URL を開く</option>
+								<option value="open_contact">コンタクト URL をブラウザで開く</option>
+								<option value="none">何もしない</option>
+							</select>
+						</label>
+						<label>
+							ミドルクリック
+							<select
+								value={cfg.hub?.middle_click ?? 'open_bbs'}
+								onchange={(e) => setHubMiddleClick(e.currentTarget.value)}
+							>
+								<option value="watch">視聴 (別ウィンドウで開く)</option>
+								<option value="open_bbs">BBS としてコンタクト URL を開く</option>
+								<option value="open_contact">コンタクト URL をブラウザで開く</option>
+								<option value="none">何もしない</option>
+							</select>
+						</label>
+						<label for="pst-server-url">
+							<span class="name">pst-server URL{@render help(HELP.pstServer)}</span>
+							<input
+								id="pst-server-url"
+								type="text"
+								placeholder="http://localhost:8080/"
+								value={cfg.hub?.pst_server_url ?? ''}
+								oninput={(e) => setPstServerUrl(e.currentTarget.value)}
+							/>
+						</label>
+					</fieldset>
+				{/if}
 			{:else if tab === 'recording' && cfg.recording}
 				<label class="check">
 					<input type="checkbox" bind:checked={cfg.recording.enabled} />
