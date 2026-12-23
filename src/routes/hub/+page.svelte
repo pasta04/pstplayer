@@ -876,6 +876,15 @@
 		closeMenu();
 	}
 
+	// フッターのコンタクト URL。ブラウザでは <a target="_blank"> の既定動作に
+	// 任せる (長押しメニューでのコピー等も効く)。Tauri の WebView では
+	// target="_blank" が機能しないので、横取りして OS の既定ブラウザへ渡す。
+	function onContactClick(ev: MouseEvent) {
+		if (!isTauri()) return;
+		ev.preventDefault();
+		openInBrowser(selectedContact);
+	}
+
 	let pstServerUrl = $state('');
 
 	// 設定を開く。Tauri は専用ウィンドウ、ブラウザは /settings を別タブで。
@@ -1281,7 +1290,19 @@
 		<span>PeerCast: {currentPeerHost}:{currentPeerPort}</span>
 		{#if selectedContact}
 			<span class="sep">·</span>
-			<span class="contact" title={selectedContact}>{selectedContact}</span>
+			{#if /^https?:\/\//i.test(selectedContact)}
+				<a
+					class="contact"
+					href={selectedContact}
+					target="_blank"
+					rel="noopener noreferrer"
+					title={selectedContact}
+					onclick={onContactClick}>{selectedContact}</a
+				>
+			{:else}
+				<!-- YP 由来の値なので、http(s) 以外 (javascript: 等) はリンクにしない。 -->
+				<span class="contact" title={selectedContact}>{selectedContact}</span>
+			{/if}
 		{/if}
 		<span class="filler"></span>
 		{#if ypNotice}
@@ -1801,6 +1822,10 @@
 		white-space: nowrap;
 		min-width: 0;
 	}
+	.statusbar a.contact {
+		color: var(--accent);
+		text-decoration: underline;
+	}
 	.statusbar .sep {
 		color: var(--fg-muted);
 	}
@@ -1849,6 +1874,18 @@
 		}
 		to {
 			transform: rotate(360deg);
+		}
+	}
+
+	/* スマホでは 11px の文字だけだと狙いにくいので、リンクのタップ領域を
+	   上下に広げる (縦 44px 相当)。 */
+	@media (max-width: 700px) {
+		.statusbar {
+			align-items: center;
+		}
+		.statusbar a.contact {
+			margin: -0.3rem 0;
+			padding: 15px 0;
 		}
 	}
 
