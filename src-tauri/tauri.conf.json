@@ -40,6 +40,14 @@
 		],
 		"category": "Video",
 		"shortDescription": "PeerCast viewer",
-		"longDescription": "Cross-platform PeerCast viewer with integrated BBS support."
+		"longDescription": "Cross-platform PeerCast viewer with integrated BBS support.",
+		"linux": {
+			"deb": {
+				"depends": ["libmpv2"]
+			},
+			"rpm": {
+				"depends": ["libmpv.so.2()(64bit)"]
+			}
+		}
 	}
 }
