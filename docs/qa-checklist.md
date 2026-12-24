@@ -378,14 +378,14 @@ curl http://localhost:8080/api/favorites            # → JSON rules (read-only)
 
 ## 9. リリースワークフロー
 
-タグ push → CI → GitHub Releases の流れ。**通常は `0.1.0-rc.1` 等で
+手動実行 / タグ push → CI → GitHub Releases の流れ。**通常は `0.1.0-rc.1` 等で
 ドライランしてから正式タグを切る**。
 
 | 項目 | 確認 |
 | --- | :---: |
-| `git tag -a 0.1.0-rc.1 -m "RC1"; git push origin 0.1.0-rc.1` | |
+| Actions → `Build artifacts` → `Run workflow` で `version` に `0.1.0-rc.1` を入力 (または `git tag -a 0.1.0-rc.1 -m "RC1"; git push origin 0.1.0-rc.1`) | |
 | `build.yml` の build job が 3 OS で走る | |
-| build 完了後 release job が動く (`refs/tags/0.1.0-rc.1`) | |
+| build 完了後 release job が動き、タグ `0.1.0-rc.1` が付く | |
 | 配布物が `pstplayer-0.1.0-rc.1-{os}-{arch}.{ext}` 形式 | |
 | `SHA256SUMS.txt` が正しいハッシュを記録 | |
 | `THIRD-PARTY-0.1.0-rc.1.md` が同梱 | |

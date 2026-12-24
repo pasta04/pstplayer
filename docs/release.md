@@ -70,27 +70,42 @@ Tauri 2 は `tauri.conf.json` から `version` を省略すると、同じ crate
 
 - 形式: `{semver}` (例: `0.1.0`, `0.2.0-rc.1`)。`v` プレフィクスは
   付けない (§1.1 参照)
-- リリースタグは **annotated tag** (`git tag -a`) を使う
+- ローカルからタグを切る場合は **annotated tag** (`git tag -a`) を使う
+  (Actions からの手動リリースで作られるのは lightweight tag)
 - CI ワークフローは `[0-9]*.[0-9]*.[0-9]*` でフィルタ
 
 ### 2.3 リリース手順
 
+まずバージョンを bump して `main` に入れる (PR 経由で可)。
+
 ```bash
-# 1. ローカル — Cargo.toml の workspace.package.version だけを bump
-vim Cargo.toml                                           # version = "0.1.0"
-cargo update -w                                          # Cargo.lock 反映
+vim Cargo.toml           # workspace.package.version だけを編集
+cargo update -w          # Cargo.lock 反映
 git commit -am "chore: release 0.1.0"
-git tag -a 0.1.0 -m "MVP release"
-git push origin main 0.1.0
-
-# 2. GitHub Actions が自動で
-#    - build.yml の build job が 3 OS で artifacts を生成
-#    - release job が前回タグ以降の PR マージを箇条書きでまとめ、
-#      タグ番号 (= "0.1.0") をタイトルとして GitHub Releases に発行
-
-# 3. 公開後 (任意)
-#    - リリースページの本文を手で整える (Highlights / Known issues 追記)
 ```
+
+その後、次のどちらかでリリースする。
+
+**A. GitHub Actions から手動実行 (推奨)** — 手元の git は不要で、
+ブラウザだけで完結する。
+
+1. Actions → `Build artifacts` → `Run workflow`
+2. ブランチは `main`、`version` に `0.1.0` を入力して実行
+
+全ビルドが成功した後に、実行したコミットへタグ `0.1.0` が作られ、
+GitHub Releases に公開される。途中で失敗した場合はタグもリリースも
+作られないので、直して再実行すればよい。`version` を空欄にすると、
+従来どおりビルドだけ行う。
+
+**B. ローカルからタグを push**
+
+```bash
+git tag -a 0.1.0 -m "MVP release"
+git push origin 0.1.0
+```
+
+どちらも、公開後に必要ならリリースページの本文を手で整える
+(Highlights / Known issues 追記)。
 
 ---
 
@@ -238,30 +253,39 @@ Windows libmpv ビルドの ffmpeg が GPL 構成になっていないか毎回�
 ### 6.1 現状の `.github/workflows/build.yml`
 
 - トリガ: `push` (main / master + 開発ブランチ + `[0-9]*.[0-9]*.[0-9]*`
-  タグ) / `workflow_dispatch`
+  タグ) / `workflow_dispatch` (任意入力 `version`)
 - ジョブ: 3 OS マトリクスで artifacts 生成 (14 日保持)
-- リリース連携: **タグ駆動で release ジョブが動く** (詳細は §6.2)
+- リリース連携: **タグ push、または `version` を入力した手動実行で
+  release ジョブが動く** (詳細は §6.2)
 
 ### 6.2 release ジョブ (実装済)
 
-`build.yml` の末尾に `release` ジョブを追加。`startsWith(github.ref,
-'refs/tags/')` でフィルタしているのでブランチ push では走らない (タグ
-駆動はブランチ非依存なので main / master どちらにタグを切っても発火)。
+最初の `meta` ジョブがリリースするかどうかを判定し、リリース時は重い
+ビルドの前に次を検証する。1 つでも外れたらビルドせずに失敗させる。
 
-実行内容:
+- `v` 無しの SemVer である
+- `Cargo.toml` の `workspace.package.version` と一致する (ドライラン用に、
+  `Cargo.toml` が `0.1.0` のまま `0.1.0-rc.1` を出すのは可)
+- (手動実行のみ) デフォルトブランチから実行していて、同名のタグがまだ無い
 
-1. `actions/download-artifact@v4` で 3 OS の artifacts を `artifacts/`
+ブランチ push と `version` 空欄の手動実行では `release` ジョブは走らない。
+手動リリースの concurrency グループは通常ビルドと分けてあり、実行中に
+`main` へ push があってもキャンセルされない。
+
+`release` ジョブの実行内容:
+
+1. `actions/download-artifact@v4` で全ビルドの artifacts を `artifacts/`
    配下に展開
-2. タグ名から `VERSION` を抽出し、`-rc.*` / `-beta.*` / `-alpha.*` が
-   含まれていれば `prerelease=true`
+2. `cargo-about` で `THIRD-PARTY.md` を生成
 3. 配布物を `pstplayer-{version}-{os}-{arch}.{ext}` にリネーム
    - Linux: `.deb` / `.AppImage` / `.rpm` をそのまま rename
    - macOS: `.app` ディレクトリは zip 化して 1 ファイルに
    - Windows: portable ディレクトリを `pstplayer-{ver}-windows-x64-portable`
      に rename してから zip
 4. `sha256sum * > SHA256SUMS.txt` でチェックサム集約
-5. `gh release create "$TAG" staging/* --generate-notes --title "$TAG"`
-   (prerelease の時は `--prerelease` を追加)
+5. `gh release create "$TAG" staging/* --generate-notes --title "$TAG"
+   --target "$GITHUB_SHA"` (`-rc.1` などハイフン付きの版は `--prerelease`
+   を追加)。タグが無ければこの時に作られる
 
 ### 6.2.1 リリースタイトルとリリースノート
 
@@ -276,8 +300,8 @@ Windows libmpv ビルドの ffmpeg が GPL 構成になっていないか毎回�
     PR はノートから除外
 
 ノート整形を変更したい場合は `.github/release.yml` のカテゴリ定義を
-触ること。タイトル / prerelease 判定を変えたい場合は build.yml の
-`Create GitHub Release` ステップを触る。
+触ること。タイトルを変えたい場合は build.yml の
+`Create GitHub Release` ステップ、prerelease 判定は `meta` ジョブを触る。
 
 ### 6.3 (任意) 将来のロジック分割
 
@@ -306,7 +330,7 @@ build と release を 1 ファイルにまとめている。将来 release 周�
 
 ## 8. リリース時のチェックリスト (運用前確認用)
 
-リリースタグを切る前に以下を全部クリアすること。
+リリース (手動実行 / タグ push) の前に以下を全部クリアすること。
 
 - [ ] `cargo fmt --all -- --check` クリア
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` クリア
