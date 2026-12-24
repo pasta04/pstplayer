@@ -9,6 +9,9 @@ name: Build artifacts
 #   1. Actions タブの "Run workflow" で main を選び、version を入力
 #      → ビルド成功後、実行したコミットにタグを作って GitHub Releases に公開
 #   2. ローカルから SemVer タグを push
+# macOS ランナーは容量不足で確保できないことがあるため、リリースは macOS を
+# 待たずに公開し、macOS 版はビルドできた時点で追加する。確保できなかった版は
+# version に加えて macos_only を有効にして実行すると、後から追加できる。
 on:
   push:
     branches:
@@ -28,12 +31,17 @@ on:
         required: false
         default: ''
         type: string
+      macos_only:
+        description: '公開済みの version に macOS 版だけを追加する (macOS を確保できなかった時用)'
+        required: false
+        default: false
+        type: boolean
 
 # 手動リリースは専用グループにする。ブランチの build と同じグループだと、
 # リリース中に main へ push が来た時点でリリースごとキャンセルされるため。
 concurrency:
-  group: ${{ inputs.version && format('release-{0}', inputs.version) || format('build-{0}-{1}', github.workflow, github.ref) }}
-  cancel-in-progress: ${{ !inputs.version }}
+  group: ${{ (inputs.version || inputs.macos_only) && format('release-{0}', inputs.version) || format('build-{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: ${{ !(inputs.version || inputs.macos_only) }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -49,6 +57,8 @@ jobs:
       release: ${{ steps.meta.outputs.release }}
       version: ${{ steps.meta.outputs.version }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      macos_only: ${{ steps.meta.outputs.macos_only }}
+      ref: ${{ steps.meta.outputs.ref }}
     steps:
       - uses: actions/checkout@v4
 
@@ -57,6 +67,9 @@ jobs:
         shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          MACOS_ONLY: ${{ inputs.macos_only }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -eu
@@ -66,6 +79,8 @@ jobs:
             VERSION="$GITHUB_REF_NAME"
           elif [ -n "$INPUT_VERSION" ]; then
             VERSION="$INPUT_VERSION"
+          elif [ "$MACOS_ONLY" = "true" ]; then
+            fail "macos_only には version の指定が必要です"
           else
             echo "release=false" >> "$GITHUB_OUTPUT"
             echo "ビルドのみ (リリースしない)"
@@ -77,6 +92,29 @@ jobs:
           [[ "$VERSION" =~ $SEMVER ]] \
             || fail "'$VERSION' は SemVer 形式ではありません (例: 1.2.0 / 1.2.0-rc.1、v は付けない)"
 
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            [ "$GITHUB_REF_NAME" = "$DEFAULT_BRANCH" ] \
+              || fail "リリースは $DEFAULT_BRANCH からのみ実行できます (選択されたブランチ: $GITHUB_REF_NAME)"
+          fi
+
+          # 公開済みリリースへの macOS 版の追加。main が先に進んでいても他 OS と
+          # 中身が揃うよう、タグのソースからビルドする。
+          if [ "$MACOS_ONLY" = "true" ]; then
+            ASSETS="$(gh release view "$VERSION" --json assets --jq '.assets[].name')" \
+              || fail "リリース $VERSION を取得できません。先に通常のリリースを実行してください"
+            if grep -q -- '-macos-' <<<"$ASSETS"; then
+              fail "リリース $VERSION には macOS 版が既にあります。差し替える場合は先にリリースページで削除してください"
+            fi
+            {
+              echo "release=true"
+              echo "version=$VERSION"
+              echo "macos_only=true"
+              echo "ref=refs/tags/$VERSION"
+            } >> "$GITHUB_OUTPUT"
+            echo "リリース $VERSION に macOS 版を追加"
+            exit 0
+          fi
+
           # バイナリに埋まるのは Cargo.toml の version なので、食い違ったまま
           # 公開しない。正式版前のドライラン用に、Cargo.toml が 1.2.0 のまま
           # 1.2.0-rc.1 を出すのは許す。
@@ -85,14 +123,12 @@ jobs:
             || fail "指定 '$VERSION' と Cargo.toml の version '$CARGO_VERSION' が一致しません。先に Cargo.toml を更新してください"
 
           if [ "$GITHUB_REF_TYPE" != "tag" ]; then
-            [ "$GITHUB_REF_NAME" = "$DEFAULT_BRANCH" ] \
-              || fail "リリースは $DEFAULT_BRANCH からのみ実行できます (選択されたブランチ: $GITHUB_REF_NAME)"
             # ls-remote --exit-code は「該当なし」で 2 を返す。通信エラーを
             # 「タグなし」と取り違えないよう区別する。
             rc=0
             git ls-remote --exit-code origin "refs/tags/$VERSION" >/dev/null || rc=$?
             case "$rc" in
-              0) fail "タグ $VERSION は既に存在します" ;;
+              0) fail "タグ $VERSION は既に存在します (macOS 版だけを追加する場合は macos_only を有効にしてください)" ;;
               2) ;;
               *) fail "タグの有無を確認できませんでした (git ls-remote: $rc)" ;;
             esac
@@ -113,6 +149,7 @@ jobs:
   build:
     name: Build (${{ matrix.os }})
     needs: meta
+    if: needs.meta.outputs.macos_only != 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -120,8 +157,6 @@ jobs:
         include:
           - os: ubuntu-24.04
             artifact: linux
-          - os: macos-latest
-            artifact: macos
           - os: windows-latest
             artifact: windows
 
@@ -132,6 +167,8 @@ jobs:
 
       - name: Install Tauri + libmpv (Linux)
         if: runner.os == 'Linux'
+        # 通常 1 分前後。apt が固まるとジョブ上限の 6 時間待つことになるため。
+        timeout-minutes: 10
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -143,17 +180,6 @@ jobs:
             libfuse2 \
             libmpv-dev \
             pkg-config
-
-      - name: Install libmpv (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          brew install mpv pkg-config
-          MPV_PREFIX="$(brew --prefix mpv)"
-          echo "MPV_PREFIX=${MPV_PREFIX}" >> "$GITHUB_ENV"
-          echo "RUSTFLAGS=-L ${MPV_PREFIX}/lib" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=${MPV_PREFIX}/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "DYLD_FALLBACK_LIBRARY_PATH=${MPV_PREFIX}/lib" >> "$GITHUB_ENV"
 
       - name: Setup MSVC environment (Windows)
         if: runner.os == 'Windows'
@@ -226,15 +252,119 @@ jobs:
 
       # ── Build ────────────────────────────────────────────────────────
 
-      - name: Tauri build (release, non-Windows)
-        if: runner.os != 'Windows'
+      - name: Tauri build (Linux)
+        if: runner.os == 'Linux'
+        run: npm run tauri build
+
+      # On Windows we skip the NSIS/MSI bundler (its libmpv-related DLL
+      # probing is flaky) and just produce a portable .exe + libmpv-2.dll
+      # zip that the user can run directly.
+      #
+      # NOTE: `cargo build --release` alone is NOT enough here. It
+      # bypasses Tauri's asset-embedding pipeline so the produced exe
+      # falls back to `devUrl` (http://localhost:1420) at runtime and
+      # the WebView shows ERR_CONNECTION_REFUSED. `tauri build
+      # --no-bundle` is the correct Tauri 2 way: it embeds the built
+      # frontend into the exe and only skips the platform installer.
+      - name: Tauri build (Windows, --no-bundle)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: npm run tauri build -- --no-bundle
+
+      # スタンドアロンの録画サーバ (常駐録画 / LAN・モバイルからのブラウザ
+      # 視聴用)。録画機能は pstplayer.exe にも内蔵されているが、アプリを閉じても
+      # 録画を続けたい / ヘッドレス運用したい場合はこの単体 exe を使う。
+      # tauri build は pstplayer パッケージしか作らない (pst-server は lib 依存)
+      # ので明示ビルドする。pst-server は libmpv 非依存なので DLL は不要。
+      - name: Build pst-server.exe (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cargo build --release -p pst-server
+
+      - name: Stage Windows portable bundle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $out = "$env:GITHUB_WORKSPACE\portable-windows"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item "target\release\pstplayer.exe" $out -Force
+          Copy-Item "target\release\pst-server.exe" $out -Force
+          # スタンドアロン pst-server がブラウザ UI (YP 一覧 → 視聴/録画) も配信
+          # できるよう、SPA ビルドを web/ として同梱する。pst-server.exe は exe
+          # 隣の web/ を自動検出するので、--web 指定なしでブラウザ視聴が使える。
+          Copy-Item -Recurse -Force "build" "$out\web"
+          Copy-Item "$env:MPV_SOURCE\64\libmpv-2.dll" $out -Force
+          Copy-Item "src-tauri\distrib\windows-portable-readme.txt" "$out\README.txt" -Force
+          Get-ChildItem $out | Format-List Name, Length
+
+      # ── Upload ───────────────────────────────────────────────────────
+
+      - name: Upload Linux artifacts
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pstplayer-${{ matrix.artifact }}
+          path: |
+            target/release/bundle/deb/*.deb
+            target/release/bundle/appimage/*.AppImage
+            target/release/bundle/rpm/*.rpm
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload Windows portable
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pstplayer-windows-portable
+          path: portable-windows/
+          if-no-files-found: error
+          retention-days: 14
+
+  # macOS は build のマトリクスに入れない。ランナーを確保できず 15 分で打ち切ら
+  # れることがあり、マトリクスに含めると release まで巻き添えで止まるため。
+  build-macos:
+    name: Build (macos-latest)
+    needs: meta
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # macos_only の時だけタグを指す。空なら通常どおり実行コミット。
+          ref: ${{ needs.meta.outputs.ref }}
+
+      - name: Install libmpv (macOS)
+        shell: bash
+        run: |
+          brew install mpv pkg-config
+          MPV_PREFIX="$(brew --prefix mpv)"
+          echo "MPV_PREFIX=${MPV_PREFIX}" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L ${MPV_PREFIX}/lib" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=${MPV_PREFIX}/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=${MPV_PREFIX}/lib" >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build-macos-latest
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: npm ci
+        run: npm ci
+
+      - name: Tauri build
         run: npm run tauri build
 
       # macOS: bundle libmpv (and its transitive dylibs) into the .app
       # so users don't need `brew install mpv`. Without this the main
       # binary references /opt/homebrew/... directly.
       - name: Bundle libmpv into .app (macOS)
-        if: runner.os == 'macOS'
         shell: bash
         # NOTE: deliberately no `set -e`. `grep` returns exit 1 when nothing
         # matches, which is a normal "leaf of dependency tree" condition for
@@ -302,78 +432,21 @@ jobs:
           echo "── otool -L main ──"
           otool -L "$MAIN" | head -20
 
-      # On Windows we skip the NSIS/MSI bundler (its libmpv-related DLL
-      # probing is flaky) and just produce a portable .exe + libmpv-2.dll
-      # zip that the user can run directly.
-      #
-      # NOTE: `cargo build --release` alone is NOT enough here. It
-      # bypasses Tauri's asset-embedding pipeline so the produced exe
-      # falls back to `devUrl` (http://localhost:1420) at runtime and
-      # the WebView shows ERR_CONNECTION_REFUSED. `tauri build
-      # --no-bundle` is the correct Tauri 2 way: it embeds the built
-      # frontend into the exe and only skips the platform installer.
-      - name: Tauri build (Windows, --no-bundle)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: npm run tauri build -- --no-bundle
-
-      # スタンドアロンの録画サーバ (常駐録画 / LAN・モバイルからのブラウザ
-      # 視聴用)。録画機能は pstplayer.exe にも内蔵されているが、アプリを閉じても
-      # 録画を続けたい / ヘッドレス運用したい場合はこの単体 exe を使う。
-      # tauri build は pstplayer パッケージしか作らない (pst-server は lib 依存)
-      # ので明示ビルドする。pst-server は libmpv 非依存なので DLL は不要。
-      - name: Build pst-server.exe (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: cargo build --release -p pst-server
-
-      - name: Stage Windows portable bundle
-        if: runner.os == 'Windows'
-        shell: pwsh
+      # upload-artifact は実行権限を保持せず、.app のまま渡すと本体が起動
+      # できなくなる。ここで zip に固めてから渡す。
+      - name: Zip .app
         run: |
-          $out = "$env:GITHUB_WORKSPACE\portable-windows"
-          New-Item -ItemType Directory -Force -Path $out | Out-Null
-          Copy-Item "target\release\pstplayer.exe" $out -Force
-          Copy-Item "target\release\pst-server.exe" $out -Force
-          # スタンドアロン pst-server がブラウザ UI (YP 一覧 → 視聴/録画) も配信
-          # できるよう、SPA ビルドを web/ として同梱する。pst-server.exe は exe
-          # 隣の web/ を自動検出するので、--web 指定なしでブラウザ視聴が使える。
-          Copy-Item -Recurse -Force "build" "$out\web"
-          Copy-Item "$env:MPV_SOURCE\64\libmpv-2.dll" $out -Force
-          Copy-Item "src-tauri\distrib\windows-portable-readme.txt" "$out\README.txt" -Force
-          Get-ChildItem $out | Format-List Name, Length
+          cd target/release/bundle/macos
+          test -x PSTPlayer.app/Contents/MacOS/pstplayer
+          zip -qry "$GITHUB_WORKSPACE/PSTPlayer.app.zip" PSTPlayer.app
 
-      # ── Upload ───────────────────────────────────────────────────────
-
-      - name: Upload Linux artifacts
-        if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v4
-        with:
-          name: pstplayer-${{ matrix.artifact }}
-          path: |
-            target/release/bundle/deb/*.deb
-            target/release/bundle/appimage/*.AppImage
-            target/release/bundle/rpm/*.rpm
-          if-no-files-found: warn
-          retention-days: 14
-
+      # .dmg は libmpv 同梱前の .app を含んでいるので含めない。
+      # 修正済み .app (Frameworks/ に libmpv.2.dylib と依存物を内包) のみ。
       - name: Upload macOS artifacts
-        if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:
-          name: pstplayer-${{ matrix.artifact }}
-          # .dmg は libmpv 同梱前の .app を含んでいるので含めない。
-          # 修正済み .app (Frameworks/ に libmpv.2.dylib と依存物を内包) のみ。
-          path: target/release/bundle/macos/*.app
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Upload Windows portable
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
-        with:
-          name: pstplayer-windows-portable
-          path: portable-windows/
+          name: pstplayer-macos
+          path: PSTPlayer.app.zip
           if-no-files-found: error
           retention-days: 14
 
@@ -391,6 +464,7 @@ jobs:
   build-pst-server-arm64:
     name: Build pst-server (linux-arm64)
     needs: meta
+    if: needs.meta.outputs.macos_only != 'true'
     runs-on: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -446,14 +520,15 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # タグ push か、version を入力した手動実行の時のみ走り、build ジョブの
-  # 全 OS artifacts を集めてリネーム → SHA-256 添付 → GitHub Releases 公開する。
+  # タグ push か、version を入力した手動実行の時のみ走り、Linux / Windows の
+  # artifacts を集めてリネーム → SHA-256 添付 → GitHub Releases 公開する。
+  # macOS は待たない (publish-macos が後から追加する)。
   # 詳細仕様は docs/release.md §6 を参照。
   release:
     name: Publish GitHub Release
     needs: [meta, build, build-pst-server-arm64]
     runs-on: ubuntu-latest
-    if: needs.meta.outputs.release == 'true'
+    if: needs.meta.outputs.release == 'true' && needs.meta.outputs.macos_only != 'true'
     permissions:
       contents: write
     steps:
@@ -490,19 +565,12 @@ jobs:
           mkdir -p "$OUT"
 
           # Linux: 単独ファイル (deb / AppImage / rpm) をそのまま rename。
+          # artifact 内は deb/ appimage/ rpm/ のサブフォルダに分かれている。
           for ext in deb AppImage rpm; do
-            for f in artifacts/pstplayer-linux/*."$ext"; do
-              [ -f "$f" ] || continue
-              cp "$f" "$OUT/pstplayer-${V}-linux-x64.${ext}"
-            done
+            f="$(find artifacts/pstplayer-linux -type f -name "*.$ext" | head -1)"
+            [ -n "$f" ] || { echo "::error::Linux 版の .$ext が見つかりません"; exit 1; }
+            cp "$f" "$OUT/pstplayer-${V}-linux-x64.${ext}"
           done
-
-          # macOS: .app ディレクトリは zip 化して 1 ファイルにする。
-          APP="$(find artifacts/pstplayer-macos -maxdepth 2 -name '*.app' -type d | head -1)"
-          if [ -n "${APP:-}" ]; then
-            ZIP="pstplayer-${V}-macos-universal.app.zip"
-            (cd "$(dirname "$APP")" && zip -qr "$OLDPWD/$OUT/$ZIP" "$(basename "$APP")")
-          fi
 
           # Windows: portable ディレクトリを rename してから zip。
           if [ -d "artifacts/pstplayer-windows-portable" ]; then
@@ -544,3 +612,39 @@ jobs:
             FLAGS+=(--prerelease)
           fi
           gh release create "$TAG" staging/* "${FLAGS[@]}"
+
+  # macOS 版をリリースに追加する。通常のリリースでは release の公開後、
+  # macos_only では単独で走る。build-macos が打ち切られた時は skip される。
+  publish-macos:
+    name: Attach macOS build to release
+    needs: [meta, release, build-macos]
+    runs-on: ubuntu-latest
+    # macos_only では release が skip されるため、暗黙の success() は使えない。
+    if: >-
+      !cancelled()
+      && needs.meta.outputs.release == 'true'
+      && needs.build-macos.result == 'success'
+      && (needs.release.result == 'success' || needs.meta.outputs.macos_only == 'true')
+    permissions:
+      contents: write
+    steps:
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pstplayer-macos
+
+      # 途中で失敗しても再実行で直せるよう、何度走っても同じ結果にする。
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          V: ${{ needs.meta.outputs.version }}
+        run: |
+          set -eu
+          ZIP="pstplayer-${V}-macos-universal.app.zip"
+          mv PSTPlayer.app.zip "$ZIP"
+          gh release download "$V" --pattern SHA256SUMS.txt --output SUMS.old
+          { grep -vF "  $ZIP" SUMS.old || true; sha256sum "$ZIP"; } | sort -k2 > SHA256SUMS.txt
+          gh release upload "$V" "$ZIP" SHA256SUMS.txt --clobber
+          cat SHA256SUMS.txt

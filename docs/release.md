@@ -92,10 +92,10 @@ git commit -am "chore: release 0.1.0"
 1. Actions → `Build artifacts` → `Run workflow`
 2. ブランチは `main`、`version` に `0.1.0` を入力して実行
 
-全ビルドが成功した後に、実行したコミットへタグ `0.1.0` が作られ、
-GitHub Releases に公開される。途中で失敗した場合はタグもリリースも
-作られないので、直して再実行すればよい。`version` を空欄にすると、
-従来どおりビルドだけ行う。
+Linux / Windows のビルドがすべて成功した後に、実行したコミットへタグ
+`0.1.0` が作られ、GitHub Releases に公開される。途中で失敗した場合は
+タグもリリースも作られないので、直して再実行すればよい。`version` を
+空欄にすると、ビルドだけ行う。
 
 **B. ローカルからタグを push**
 
@@ -106,6 +106,22 @@ git push origin 0.1.0
 
 どちらも、公開後に必要ならリリースページの本文を手で整える
 (Highlights / Known issues 追記)。
+
+#### macOS 版だけを後から追加する
+
+GitHub の macOS ランナーは容量不足で確保できず、ジョブが 15 分で打ち
+切られることがある
+([runner-images#15291](https://github.com/actions/runner-images/issues/15291))。
+そのためリリースは macOS を待たずに公開し、macOS 版はビルドできた時点で
+自動的に追加する。確保できなかった場合は、後から次の手順で追加する。
+
+1. Actions → `Build artifacts` → `Run workflow`
+2. ブランチは `main`、`version` に公開済みのバージョンを入力し、
+   `macos_only` にチェックを入れて実行
+
+`main` が先に進んでいても、そのバージョンのタグのソースからビルドする。
+`SHA256SUMS.txt` にも macOS 版の行が追記される。元の実行から 30 日以内
+なら、その実行画面の「Re-run failed jobs」でも同じ結果になる。
 
 ---
 
@@ -254,7 +270,8 @@ Windows libmpv ビルドの ffmpeg が GPL 構成になっていないか毎回�
 
 - トリガ: `push` (main / master + 開発ブランチ + `[0-9]*.[0-9]*.[0-9]*`
   タグ) / `workflow_dispatch` (任意入力 `version`)
-- ジョブ: 3 OS マトリクスで artifacts 生成 (14 日保持)
+- ジョブ: `build` (Linux / Windows)、`build-macos`、
+  `build-pst-server-arm64` で artifacts 生成 (14 日保持)
 - リリース連携: **タグ push、または `version` を入力した手動実行で
   release ジョブが動く** (詳細は §6.2)
 
@@ -267,6 +284,8 @@ Windows libmpv ビルドの ffmpeg が GPL 構成になっていないか毎回�
 - `Cargo.toml` の `workspace.package.version` と一致する (ドライラン用に、
   `Cargo.toml` が `0.1.0` のまま `0.1.0-rc.1` を出すのは可)
 - (手動実行のみ) デフォルトブランチから実行していて、同名のタグがまだ無い
+- (`macos_only` のみ) リリースが公開済みで、macOS 版がまだ付いていない。
+  この場合 `Cargo.toml` との一致とタグの有無は確認しない
 
 ブランチ push と `version` 空欄の手動実行では `release` ジョブは走らない。
 手動リリースの concurrency グループは通常ビルドと分けてあり、実行中に
@@ -274,18 +293,23 @@ Windows libmpv ビルドの ffmpeg が GPL 構成になっていないか毎回�
 
 `release` ジョブの実行内容:
 
-1. `actions/download-artifact@v4` で全ビルドの artifacts を `artifacts/`
-   配下に展開
+1. `actions/download-artifact@v4` で artifacts を `artifacts/` 配下に展開
 2. `cargo-about` で `THIRD-PARTY.md` を生成
 3. 配布物を `pstplayer-{version}-{os}-{arch}.{ext}` にリネーム
-   - Linux: `.deb` / `.AppImage` / `.rpm` をそのまま rename
-   - macOS: `.app` ディレクトリは zip 化して 1 ファイルに
+   - Linux: `.deb` / `.AppImage` / `.rpm` をそのまま rename (1 つでも
+     無ければ失敗させる)
    - Windows: portable ディレクトリを `pstplayer-{ver}-windows-x64-portable`
      に rename してから zip
 4. `sha256sum * > SHA256SUMS.txt` でチェックサム集約
 5. `gh release create "$TAG" staging/* --generate-notes --title "$TAG"
    --target "$GITHUB_SHA"` (`-rc.1` などハイフン付きの版は `--prerelease`
    を追加)。タグが無ければこの時に作られる
+
+`publish-macos` ジョブは `release` と `build-macos` の両方が成功した時
+(`macos_only` では `build-macos` だけ) に走り、macOS 版と更新した
+`SHA256SUMS.txt` を `gh release upload` でリリースに追加する。`.app` は
+`build-macos` の中で zip に固めてから渡す (`upload-artifact` は実行権限を
+保持せず、そのまま渡すと起動できない `.app` になるため)。
 
 ### 6.2.1 リリースタイトルとリリースノート
 
