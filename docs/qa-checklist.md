@@ -385,10 +385,13 @@ curl http://localhost:8080/api/favorites            # → JSON rules (read-only)
 | --- | :---: |
 | Actions → `Build artifacts` → `Run workflow` で `version` に `0.1.0-rc.1` を入力 (または `git tag -a 0.1.0-rc.1 -m "RC1"; git push origin 0.1.0-rc.1`) | |
 | `build.yml` の build job が 3 OS で走る | |
-| build 完了後 release job が動き、タグ `0.1.0-rc.1` が付く | |
+| Linux / Windows の build 完了後 (macOS を待たずに) release job が動き、タグ `0.1.0-rc.1` が付く | |
 | 配布物が `pstplayer-0.1.0-rc.1-{os}-{arch}.{ext}` 形式 | |
 | `SHA256SUMS.txt` が正しいハッシュを記録 | |
 | `THIRD-PARTY-0.1.0-rc.1.md` が同梱 | |
+| `.deb` / `.AppImage` / `.rpm` がリリースに添付されている | |
+| macOS 版が後から追加され、`SHA256SUMS.txt` にも載る | |
+| `macos_only` で公開済みリリースに macOS 版だけを追加できる | |
 | Release が prerelease 扱いになる (rc / beta / alpha) | |
 | Release タイトルが `0.1.0-rc.1` (タグそのまま、PSTPlayer prefix 無し) | |
 | Release notes が `.github/release.yml` のカテゴリ (🚀 / 🐛 / 📝 / 🔧) で整形 | |
