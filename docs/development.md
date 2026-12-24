@@ -117,7 +117,7 @@ npm run tauri build
    - `pstplayer-linux` — `.deb` / `.AppImage` / `.rpm`
    - `pstplayer-macos` — `.dmg` / `.app`
    - `pstplayer-windows-portable` — `pstplayer.exe` + `libmpv-2.dll` + `README.txt` の ZIP
-3. **PR ブランチで artifact が欲しい場合**: Actions タブ → `Build artifacts` → **Run workflow** → 対象ブランチを選択 → 実行
+3. **PR ブランチで artifact が欲しい場合**: Actions タブ → `Build artifacts` → **Run workflow** → 対象ブランチを選択 → `version` は空欄のまま実行 (入力するとリリースになる。[release.md](release.md) §2.3)
 
 ## 実装状況
 

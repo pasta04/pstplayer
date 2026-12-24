@@ -2,7 +2,13 @@ name: Build artifacts
 
 # 配布バイナリ生成は重い (libmpv-dev + cargo tauri build × 3 OS) ため、
 # PR では走らせず、main へのマージ後 と 手動起動 (workflow_dispatch) のみ。
-# PR で動作確認したい場合は Actions タブから "Run workflow" → ブランチ選択。
+# PR で動作確認したい場合は Actions タブから "Run workflow" → ブランチ選択
+# (version は空欄のまま)。
+#
+# リリースは次のどちらかで行う (詳細は docs/release.md §2.3 / §6.2):
+#   1. Actions タブの "Run workflow" で main を選び、version を入力
+#      → ビルド成功後、実行したコミットにタグを作って GitHub Releases に公開
+#   2. ローカルから SemVer タグを push
 on:
   push:
     branches:
@@ -16,17 +22,97 @@ on:
       # 詳細は docs/release.md §6.2 を参照。
       - '[0-9]*.[0-9]*.[0-9]*'
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'リリースする場合のみ入力 (例: 1.2.0)。Cargo.toml の version と一致必須 (-rc.1 等の付加は可)。空欄ならビルドだけ行う'
+        required: false
+        default: ''
+        type: string
 
+# 手動リリースは専用グループにする。ブランチの build と同じグループだと、
+# リリース中に main へ push が来た時点でリリースごとキャンセルされるため。
 concurrency:
-  group: build-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ inputs.version && format('release-{0}', inputs.version) || format('build-{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: ${{ !inputs.version }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # リリースするかどうかの判定と、バージョンの検証。重い build の前に落とす。
+  meta:
+    name: Resolve version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.meta.outputs.release }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and validate version
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -eu
+          fail() { echo "::error::$1"; exit 1; }
+
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            VERSION="$GITHUB_REF_NAME"
+          elif [ -n "$INPUT_VERSION" ]; then
+            VERSION="$INPUT_VERSION"
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "ビルドのみ (リリースしない)"
+            exit 0
+          fi
+
+          # タグは `v` 接頭辞なしの SemVer (例: `0.1.0`, `0.2.0-rc.1`)。
+          SEMVER='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+          [[ "$VERSION" =~ $SEMVER ]] \
+            || fail "'$VERSION' は SemVer 形式ではありません (例: 1.2.0 / 1.2.0-rc.1、v は付けない)"
+
+          # バイナリに埋まるのは Cargo.toml の version なので、食い違ったまま
+          # 公開しない。正式版前のドライラン用に、Cargo.toml が 1.2.0 のまま
+          # 1.2.0-rc.1 を出すのは許す。
+          CARGO_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          [ "$VERSION" = "$CARGO_VERSION" ] || [ "${VERSION%%-*}" = "$CARGO_VERSION" ] \
+            || fail "指定 '$VERSION' と Cargo.toml の version '$CARGO_VERSION' が一致しません。先に Cargo.toml を更新してください"
+
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            [ "$GITHUB_REF_NAME" = "$DEFAULT_BRANCH" ] \
+              || fail "リリースは $DEFAULT_BRANCH からのみ実行できます (選択されたブランチ: $GITHUB_REF_NAME)"
+            # ls-remote --exit-code は「該当なし」で 2 を返す。通信エラーを
+            # 「タグなし」と取り違えないよう区別する。
+            rc=0
+            git ls-remote --exit-code origin "refs/tags/$VERSION" >/dev/null || rc=$?
+            case "$rc" in
+              0) fail "タグ $VERSION は既に存在します" ;;
+              2) ;;
+              *) fail "タグの有無を確認できませんでした (git ls-remote: $rc)" ;;
+            esac
+          fi
+
+          # 0.2.0-rc.1 のようなハイフン付きは prerelease 扱い。
+          case "$VERSION" in
+            *-*) PRERELEASE=true ;;
+            *) PRERELEASE=false ;;
+          esac
+          {
+            echo "release=true"
+            echo "version=$VERSION"
+            echo "prerelease=$PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
+          echo "リリース: $VERSION (prerelease=$PRERELEASE)"
+
   build:
     name: Build (${{ matrix.os }})
+    needs: meta
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -304,6 +390,7 @@ jobs:
   # 一切依存しないバイナリになる (Pi の glibc バージョンに関係なく動く)。
   build-pst-server-arm64:
     name: Build pst-server (linux-arm64)
+    needs: meta
     runs-on: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -359,16 +446,14 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # `v*` タグが push された時のみ走り、build ジョブの全 OS artifacts
-  # を集めてリネーム → SHA-256 添付 → GitHub Releases 公開する。
+  # タグ push か、version を入力した手動実行の時のみ走り、build ジョブの
+  # 全 OS artifacts を集めてリネーム → SHA-256 添付 → GitHub Releases 公開する。
   # 詳細仕様は docs/release.md §6 を参照。
   release:
     name: Publish GitHub Release
-    needs: [build, build-pst-server-arm64]
+    needs: [meta, build, build-pst-server-arm64]
     runs-on: ubuntu-latest
-    # タグ push 以外 (= ブランチ push, workflow_dispatch) では release
-    # ジョブを skip。タグは SemVer (`0.1.0` 等) を期待。
-    if: startsWith(github.ref, 'refs/tags/')
+    if: needs.meta.outputs.release == 'true'
     permissions:
       contents: write
     steps:
@@ -396,29 +481,11 @@ jobs:
       - name: Generate THIRD-PARTY.md
         run: cargo about generate about.hbs > THIRD-PARTY.md
 
-      - name: Derive version + prerelease flag
-        id: meta
-        shell: bash
-        run: |
-          set -eu
-          # タグは `v` 接頭辞なしの SemVer (例: `0.1.0`, `0.2.0-rc.1`)。
-          # TAG と VERSION が同一になる。
-          TAG="${GITHUB_REF#refs/tags/}"
-          VERSION="$TAG"
-          IS_PRERELEASE=false
-          # 0.2.0-rc.1 / -beta.1 / -alpha.1 は prerelease 扱い。
-          case "$TAG" in
-            *-rc.*|*-beta.*|*-alpha.*) IS_PRERELEASE=true ;;
-          esac
-          echo "tag=$TAG"             >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION"     >> "$GITHUB_OUTPUT"
-          echo "prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
-
       - name: Rename artifacts + compute SHA-256
         shell: bash
         run: |
           set -eu
-          V="${{ steps.meta.outputs.version }}"
+          V="${{ needs.meta.outputs.version }}"
           OUT=staging
           mkdir -p "$OUT"
 
@@ -465,13 +532,15 @@ jobs:
         shell: bash
         run: |
           set -eu
-          TAG="${{ steps.meta.outputs.tag }}"
+          TAG="${{ needs.meta.outputs.version }}"
           # タイトルはタグ番号そのまま (例: "0.1.0")。
           # 本文 (release notes) は --generate-notes で GitHub が
           # 前回タグ以降の PR を箇条書きで自動生成。整形ルールは
           # .github/release.yml を参照。
-          FLAGS=(--generate-notes --title "$TAG")
-          if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
+          # 手動実行ではタグがまだ無いので、--target のコミット (= ビルドした
+          # コミット) に作られる。タグ push の場合は既存タグがそのまま使われる。
+          FLAGS=(--generate-notes --title "$TAG" --target "$GITHUB_SHA")
+          if [ "${{ needs.meta.outputs.prerelease }}" = "true" ]; then
             FLAGS+=(--prerelease)
           fi
           gh release create "$TAG" staging/* "${FLAGS[@]}"
