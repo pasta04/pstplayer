@@ -380,35 +380,54 @@ jobs:
           FRAMEWORKS="$APP/Contents/Frameworks"
           mkdir -p "$FRAMEWORKS"
 
-          # List the non-system, non-@rpath dylibs referenced by $1.
+          # List the non-system dylibs referenced by $1.
           list_external_deps() {
             otool -L "$1" 2>/dev/null \
               | awk 'NR>1 {print $1}' \
               | grep -Ev '^/(usr/lib|System)/' \
-              | grep -v '^@' \
               || true
           }
 
-          # Recursively copy a dylib and rewrite install-names.
+          # Homebrew の dylib には同じ formula 内の兄弟を @rpath/ や
+          # @loader_path/ で参照するものがある (例: libbrotlidec →
+          # @rpath/libbrotlicommon)。参照元が元々あった場所 ($2) から実体を探す。
+          resolve_dep() {
+            local dep="$1" origin="$2" c
+            case "$dep" in
+              @*)
+                for c in "$origin/$(basename "$dep")" "$BREW_LIB/$(basename "$dep")"; do
+                  if [ -f "$c" ]; then echo "$c"; return; fi
+                done ;;
+              *) echo "$dep" ;;
+            esac
+          }
+
+          # Recursively copy the deps of dylib $1 (originally located in
+          # directory $2) and rewrite install-names.
           copy_deps() {
-            local file="$1"
-            local dep name
+            local file="$1" origin="$2"
+            local dep name src
             for dep in $(list_external_deps "$file"); do
               name="$(basename "$dep")"
               if [ ! -f "$FRAMEWORKS/$name" ]; then
-                cp -L "$dep" "$FRAMEWORKS/$name"
+                src="$(resolve_dep "$dep" "$origin")"
+                if [ -z "$src" ]; then
+                  echo "::error::$(basename "$file") が参照する $dep の実体が見つかりません"
+                  exit 1
+                fi
+                cp -L "$src" "$FRAMEWORKS/$name"
                 chmod +w "$FRAMEWORKS/$name"
                 install_name_tool -id "@rpath/$name" "$FRAMEWORKS/$name" 2>/dev/null || true
-                copy_deps "$FRAMEWORKS/$name"
+                copy_deps "$FRAMEWORKS/$name" "$(dirname "$src")"
               fi
-            done
-            # Rewrite refs inside $file to use @rpath/.
-            for dep in $(list_external_deps "$file"); do
-              name="$(basename "$dep")"
-              install_name_tool -change "$dep" "@rpath/$name" "$file" 2>/dev/null || true
+              # Rewrite refs inside $file to use @rpath/.
+              if [ "$dep" != "@rpath/$name" ]; then
+                install_name_tool -change "$dep" "@rpath/$name" "$file" 2>/dev/null || true
+              fi
             done
           }
 
+          BREW_LIB="$(brew --prefix)/lib"
           LIBMPV_SRC="$(brew --prefix mpv)/lib/libmpv.2.dylib"
           if [ ! -f "$LIBMPV_SRC" ]; then
             echo "libmpv not found at $LIBMPV_SRC"
@@ -418,7 +437,7 @@ jobs:
           cp -L "$LIBMPV_SRC" "$FRAMEWORKS/libmpv.2.dylib"
           chmod +w "$FRAMEWORKS/libmpv.2.dylib"
           install_name_tool -id "@rpath/libmpv.2.dylib" "$FRAMEWORKS/libmpv.2.dylib" 2>/dev/null || true
-          copy_deps "$FRAMEWORKS/libmpv.2.dylib"
+          copy_deps "$FRAMEWORKS/libmpv.2.dylib" "$(dirname "$LIBMPV_SRC")"
 
           # Make the main binary look in Frameworks/ first.
           install_name_tool -change \
@@ -427,10 +446,54 @@ jobs:
             "$MAIN" 2>/dev/null || true
           install_name_tool -add_rpath "@executable_path/../Frameworks" "$MAIN" 2>/dev/null || true
 
+          # install_name_tool で書き換えると署名が無効になり、Apple シリコンでは
+          # 読み込み時に強制終了される。ad-hoc で署名し直す (中身 → 外側の順)。
+          codesign --force --sign - "$FRAMEWORKS"/*.dylib
+          codesign --force --sign - "$APP"
+
           echo "── Frameworks ──"
           ls -la "$FRAMEWORKS"
           echo "── otool -L main ──"
           otool -L "$MAIN" | head -20
+
+      # 起動できない .app を配布しないための検査。
+      - name: Verify .app
+        shell: bash
+        run: |
+          APP="$PWD/target/release/bundle/macos/PSTPlayer.app"
+          FRAMEWORKS="$APP/Contents/Frameworks"
+
+          # 1. システム以外の参照がすべて Frameworks/ 内で解決できること
+          ng=0
+          for f in "$APP/Contents/MacOS/pstplayer" "$FRAMEWORKS"/*.dylib; do
+            for dep in $(otool -L "$f" | awk 'NR>1 {print $1}' | grep -Ev '^/(usr/lib|System)/' || true); do
+              if [ "$dep" != "@rpath/$(basename "$dep")" ] || [ ! -f "$FRAMEWORKS/$(basename "$dep")" ]; then
+                echo "::error::$(basename "$f") の参照 $dep が .app 内で解決できません"
+                ng=1
+              fi
+            done
+          done
+          [ "$ng" = 0 ]
+
+          # 2. 署名が有効であること
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+          # 3. 同梱した libmpv を実際に読み込めること。Homebrew 側の実体で
+          #    通ってしまわないよう、フォールバックの探索パスは外す。
+          cat > "$RUNNER_TEMP/load.c" <<'EOF'
+          #include <dlfcn.h>
+          #include <stdio.h>
+          int main(void) {
+            if (!dlopen("@rpath/libmpv.2.dylib", RTLD_NOW)) {
+              fprintf(stderr, "%s\n", dlerror());
+              return 1;
+            }
+            puts("libmpv: OK");
+            return 0;
+          }
+          EOF
+          cc "$RUNNER_TEMP/load.c" -o "$RUNNER_TEMP/load" -Wl,-rpath,"$FRAMEWORKS"
+          env -u DYLD_FALLBACK_LIBRARY_PATH "$RUNNER_TEMP/load"
 
       # upload-artifact は実行権限を保持せず、.app のまま渡すと本体が起動
       # できなくなる。ここで zip に固めてから渡す。
