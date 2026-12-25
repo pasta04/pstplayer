@@ -172,6 +172,11 @@ PSTPlayer.app/
 `brew install mpv` をユーザーに要求しないために Frameworks/ 同梱は
 必須。`.app.zip` で配布 (.dmg は cosmetic な ON/OFF 判断、現状は無し)。
 
+同梱時に参照先を書き換えるとコード署名が無効になり、Apple シリコンでは
+読み込めなくなる。そのため書き換え後に ad-hoc 署名をやり直し、zip に
+する前に参照の解決・署名・libmpv の読み込みを検査する (失敗したら配布
+しない)。
+
 ### 3.4 Linux .deb / .rpm の依存
 
 - `libmpv2` (mpv のシステムライブラリに依存。AppImage では同梱)
